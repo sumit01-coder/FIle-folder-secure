@@ -129,6 +129,8 @@ class GuiAndShortcutsTests(unittest.TestCase):
 
             win._navigate("activity")
             self.assertGreaterEqual(win.activity_table.rowCount(), 1)
+            win.btn_help.click()
+            self.assertIs(win.center_stack.currentWidget(), win.page_guide)
             win._navigate("recovery")
             self.assertFalse(win.btn_rec_begin.isEnabled())
             win._navigate("settings")

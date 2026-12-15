@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QStackedWidget,
     QTableWidget,
@@ -470,17 +471,17 @@ class SecureLockerWindow(QMainWindow):
         dz_lay.addWidget(self.drop_badge)
         dz_lay.addWidget(self.btn_clear_target)
 
-        self.btn_choose_file = QPushButton("Choose file")
+        self.btn_choose_file = QPushButton(" Choose file")
         self.btn_choose_file.setObjectName("HeaderPillBtn")
         self.btn_choose_file.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_choose_file.clicked.connect(self._browse_file)
 
-        self.btn_choose_folder = QPushButton("Choose folder")
+        self.btn_choose_folder = QPushButton(" Choose folder")
         self.btn_choose_folder.setObjectName("HeaderPillBtn")
         self.btn_choose_folder.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_choose_folder.clicked.connect(self._browse_folder)
 
-        self.btn_open_vault = QPushButton("Open vault")
+        self.btn_open_vault = QPushButton(" Open vault")
         self.btn_open_vault.setObjectName("HeaderPillBtn")
         self.btn_open_vault.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_open_vault.clicked.connect(self._browse_vault)
@@ -535,6 +536,7 @@ class SecureLockerWindow(QMainWindow):
 
         _add_nav("pair", "Pair 2FA")
         _add_nav("activity", "Activity Log")
+        _add_nav("guide", "User Guide")
         _add_nav("settings", "Settings")
 
         lay.addStretch(1)
@@ -575,6 +577,7 @@ class SecureLockerWindow(QMainWindow):
         self.page_pair = self._build_pair_page()
         self.page_recover = self._build_recover_page()
         self.page_activity = self._build_activity_page()
+        self.page_guide = self._build_guide_page()
         self.page_settings = self._build_settings_page()
 
         for page in (
@@ -582,6 +585,7 @@ class SecureLockerWindow(QMainWindow):
             self.page_pair,
             self.page_recover,
             self.page_activity,
+            self.page_guide,
             self.page_settings,
         ):
             self.center_stack.addWidget(page)
@@ -672,26 +676,80 @@ class SecureLockerWindow(QMainWindow):
         self.vault_table.itemClicked.connect(self._on_table_row_clicked)
         lay.addWidget(self.vault_table, 1)
 
-        # Clean Empty State
+        # Interactive Quick-Start Step-by-Step Guide (shown when 0 vaults in view)
         self.empty_frame = QFrame()
         self.empty_frame.setObjectName("DropZone")
         ef_lay = QVBoxLayout(self.empty_frame)
-        ef_lay.setContentsMargins(24, 30, 24, 30)
-        ef_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        ef_lay.setSpacing(8)
+        ef_lay.setContentsMargins(24, 20, 24, 20)
+        ef_lay.setSpacing(10)
+
+        ef_hdr = QHBoxLayout()
+        ef_hdr.setSpacing(10)
         self.empty_icon = QLabel()
-        self.empty_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        ef_title = QLabel("No vaults in this view yet")
+        ef_t_col = QVBoxLayout()
+        ef_t_col.setSpacing(1)
+        ef_title = QLabel("Quick Start Guide — How to Use SecureLocker")
         ef_title.setStyleSheet("font-size: 14px; font-weight: 700;")
-        ef_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         ef_sub = QLabel(
-            "Pair Google Authenticator once, then drop any file or folder above to seal it with AES-256-GCM."
+            "Follow these 4 steps to encrypt any file or folder with Passphrase + Google Authenticator."
         )
         ef_sub.setObjectName("MutedLabel")
-        ef_sub.setWordWrap(True)
-        ef_sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        ef_t_col.addWidget(ef_title)
+        ef_t_col.addWidget(ef_sub)
+        ef_hdr.addWidget(self.empty_icon)
+        ef_hdr.addLayout(ef_t_col, 1)
+        ef_lay.addLayout(ef_hdr)
+
+        quick_steps = [
+            (
+                "1",
+                "Pair Google Authenticator",
+                "Click Pair 2FA, set a 12+ character passphrase, scan the QR code on your phone, and save your one-time SLK-REC-... Recovery Key offline.",
+            ),
+            (
+                "2",
+                "Drop or Choose Target",
+                "Drag any file or folder onto the drop zone above (or click Choose file / Choose folder).",
+            ),
+            (
+                "3",
+                "Lock & Self-Verify",
+                "Enter your passphrase on the right panel and click Lock File / Lock Folder. AES-256-GCM + SHA-256 verify before plaintext is removed.",
+            ),
+            (
+                "4",
+                "Unlock or Verify Anytime",
+                "Click Open vault (or select a locked row), enter your passphrase + live 6-digit 2FA code, and click Unlock Vault or Verify.",
+            ),
+        ]
+        for num, step_title, step_desc in quick_steps:
+            step_card = QFrame()
+            step_card.setObjectName("SurfaceCard")
+            sc_l = QHBoxLayout(step_card)
+            sc_l.setContentsMargins(12, 8, 12, 8)
+            sc_l.setSpacing(10)
+            num_pill = QLabel(num)
+            num_pill.setFixedSize(22, 22)
+            num_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            num_pill.setStyleSheet(
+                "background-color: #1668E3; color: #FFFFFF; border-radius: 11px; "
+                "font-size: 11px; font-weight: 700;"
+            )
+            txt_l = QVBoxLayout()
+            txt_l.setSpacing(1)
+            st_lbl = QLabel(step_title)
+            st_lbl.setStyleSheet("font-size: 12px; font-weight: 700;")
+            sd_lbl = QLabel(step_desc)
+            sd_lbl.setObjectName("MutedLabel")
+            sd_lbl.setWordWrap(True)
+            txt_l.addWidget(st_lbl)
+            txt_l.addWidget(sd_lbl)
+            sc_l.addWidget(num_pill, 0, Qt.AlignmentFlag.AlignTop)
+            sc_l.addLayout(txt_l, 1)
+            ef_lay.addWidget(step_card)
+
         ef_btns = QHBoxLayout()
-        ef_btns.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        ef_btns.setSpacing(8)
         btn_ef_pair = QPushButton("Pair Authenticator")
         btn_ef_pair.setObjectName("PrimaryBtn")
         btn_ef_pair.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -700,13 +758,16 @@ class SecureLockerWindow(QMainWindow):
         btn_ef_pick.setObjectName("SecondaryBtn")
         btn_ef_pick.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_ef_pick.clicked.connect(self._browse_file)
+        btn_ef_guide = QPushButton("Full User Guide")
+        btn_ef_guide.setObjectName("SmallPillBtn")
+        btn_ef_guide.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_ef_guide.clicked.connect(lambda: self._navigate("guide"))
         ef_btns.addWidget(btn_ef_pair)
         ef_btns.addWidget(btn_ef_pick)
-        ef_lay.addWidget(self.empty_icon)
-        ef_lay.addWidget(ef_title)
-        ef_lay.addWidget(ef_sub)
+        ef_btns.addWidget(btn_ef_guide)
+        ef_btns.addStretch(1)
         ef_lay.addLayout(ef_btns)
-        lay.addWidget(self.empty_frame)
+        lay.addWidget(self.empty_frame, 1)
         self.empty_frame.hide()
 
         return page
@@ -963,6 +1024,129 @@ class SecureLockerWindow(QMainWindow):
         lay.addWidget(self.activity_table, 1)
         return page
 
+    def _build_guide_page(self) -> QWidget:
+        page = QWidget()
+        outer = QVBoxLayout(page)
+        outer.setContentsMargins(20, 16, 20, 16)
+        outer.setSpacing(10)
+
+        hdr = QHBoxLayout()
+        t_col = QVBoxLayout()
+        t_col.setSpacing(1)
+        title = QLabel("Step-by-Step User Guide")
+        title.setObjectName("SectionHeading")
+        sub = QLabel("Complete walkthrough for pairing 2FA, locking, verifying, unlocking, and recovery.")
+        sub.setObjectName("MutedLabel")
+        t_col.addWidget(title)
+        t_col.addWidget(sub)
+        hdr.addLayout(t_col, 1)
+        btn_back = QPushButton("Back to Workspace")
+        btn_back.setObjectName("SmallPillBtn")
+        btn_back.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_back.clicked.connect(lambda: self._navigate("vaults"))
+        hdr.addWidget(btn_back)
+        outer.addLayout(hdr)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setStyleSheet("QScrollArea { background: transparent; }")
+
+        content = QWidget()
+        content.setStyleSheet("background: transparent;")
+        c_lay = QVBoxLayout(content)
+        c_lay.setContentsMargins(0, 2, 6, 4)
+        c_lay.setSpacing(8)
+
+        guide_sections = [
+            (
+                "Step 1",
+                "Pair Google Authenticator (One-Time Setup)",
+                "Open Pair 2FA (Ctrl+2), enter an optional Vault label and a 12+ character passphrase, "
+                "click Generate Setup Key & QR, scan the QR with Google Authenticator, enter the 6-digit code, "
+                "and save your SLK-REC-... Emergency Recovery Key offline.",
+                "Open Pair 2FA",
+                lambda: self._navigate("pair"),
+            ),
+            (
+                "Step 2",
+                "Lock a File or Folder",
+                "Drag any file or folder onto the dashed drop zone (or click Choose file / Choose folder). "
+                "Pick your paired Vault on the right, type your passphrase, and click Lock File / Lock Folder. "
+                "Single files seal to <name>.vlslock; folders seal to vault.vlslock after 100% SHA-256 self-verification.",
+                "Choose File",
+                self._browse_file,
+            ),
+            (
+                "Step 3",
+                "Verify Integrity (Without Extracting)",
+                "Click Open vault (or select a locked row in Vault Workspace), enter your passphrase and live "
+                "6-digit 2FA code (check the 30s ring timer), then click Verify to check every AES-256-GCM tag and SHA-256.",
+                "Open Vault",
+                self._browse_vault,
+            ),
+            (
+                "Step 4",
+                "Unlock Your Files",
+                "Load the .vlslock container, enter your passphrase and current 6-digit 2FA code, and click Unlock Vault. "
+                "Original files, hidden configs, and timestamps restore atomically (check Keep source files to keep the .vlslock).",
+                "Go to Workspace",
+                lambda: self._navigate("vaults"),
+            ),
+            (
+                "Step 5",
+                "Emergency Recovery (Lost Phone or Windows Reset)",
+                "If DPAPI state is missing or your phone is lost, open Recovery, browse to your .vlslock file, "
+                "paste your SLK-REC-... key + passphrase, unwrap a new 2FA QR code, and confirm the new 6-digit OTP.",
+                "Open Recovery",
+                lambda: self._navigate("recovery"),
+            ),
+        ]
+
+        for badge_txt, head_txt, desc_txt, btn_txt, handler in guide_sections:
+            card = QFrame()
+            card.setObjectName("DropZone")
+            cl = QVBoxLayout(card)
+            cl.setContentsMargins(14, 10, 14, 10)
+            cl.setSpacing(6)
+
+            top = QHBoxLayout()
+            pill = QLabel(badge_txt)
+            pill.setStyleSheet(
+                "background-color: #1668E3; color: #FFFFFF; border-radius: 8px; "
+                "padding: 2px 8px; font-size: 10.5px; font-weight: 700;"
+            )
+            h_lbl = QLabel(head_txt)
+            h_lbl.setStyleSheet("font-size: 12.5px; font-weight: 700;")
+            act_btn = QPushButton(btn_txt)
+            act_btn.setObjectName("SmallPillBtn")
+            act_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            act_btn.clicked.connect(handler)
+            top.addWidget(pill)
+            top.addWidget(h_lbl, 1)
+            top.addWidget(act_btn)
+
+            d_lbl = QLabel(desc_txt)
+            d_lbl.setObjectName("MutedLabel")
+            d_lbl.setWordWrap(True)
+
+            cl.addLayout(top)
+            cl.addWidget(d_lbl)
+            c_lay.addWidget(card)
+
+        tips = QLabel(
+            "Tips: Create a .lockerignore file inside folders to skip patterns (e.g. dist/, *.log). "
+            "Shortcuts: Ctrl+1 Workspace | Ctrl+2 Pair 2FA | Ctrl+T Light/Dark Theme | Ctrl+, Settings."
+        )
+        tips.setObjectName("MutedLabel")
+        tips.setWordWrap(True)
+        c_lay.addWidget(tips)
+        c_lay.addStretch(1)
+
+        scroll.setWidget(content)
+        outer.addWidget(scroll, 1)
+        return page
+
     def _build_settings_page(self) -> QWidget:
         page = QWidget()
         lay = QVBoxLayout(page)
@@ -1049,18 +1233,8 @@ class SecureLockerWindow(QMainWindow):
         self.btn_help.setObjectName("IconBtn")
         self.btn_help.setFixedSize(22, 22)
         self.btn_help.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_help.setToolTip(
-            "Select a plaintext file/folder to lock, or a .vlslock archive to unlock or verify."
-        )
-        self.btn_help.clicked.connect(
-            lambda: QMessageBox.information(
-                self,
-                APP_NAME,
-                "1. Choose a target file, folder, or .vlslock container.\n"
-                "2. Enter your master passphrase (12+ chars).\n"
-                "3. For Unlock or Verify, enter the live 6-digit Google Authenticator code.",
-            )
-        )
+        self.btn_help.setToolTip("Open Step-by-Step User Guide")
+        self.btn_help.clicked.connect(lambda: self._navigate("guide"))
         a_hdr.addWidget(self.action_lock_icon)
         a_hdr.addWidget(a_title)
         a_hdr.addStretch(1)
@@ -1071,6 +1245,7 @@ class SecureLockerWindow(QMainWindow):
         lbl_v = QLabel("Vault")
         lbl_v.setFixedWidth(74)
         self.vault_combo = QComboBox()
+        self.vault_combo.setPlaceholderText("Pair a vault first...")
         r_v.addWidget(lbl_v)
         r_v.addWidget(self.vault_combo, 1)
         a_lay.addLayout(r_v)
@@ -1319,6 +1494,7 @@ class SecureLockerWindow(QMainWindow):
             "recovery": "shield",
             "pair": "shield_check",
             "activity": "activity",
+            "guide": "book_open",
             "settings": "settings",
         }
         for key, btn in self._nav_buttons.items():
@@ -1368,6 +1544,8 @@ class SecureLockerWindow(QMainWindow):
         elif key == "activity":
             self._refresh_activity()
             self.center_stack.setCurrentWidget(self.page_activity)
+        elif key == "guide":
+            self.center_stack.setCurrentWidget(self.page_guide)
         elif key == "settings":
             self.center_stack.setCurrentWidget(self.page_settings)
 
