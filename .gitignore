@@ -1,0 +1,17 @@
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+
+# Vault containers, lock artifacts, and local secrets
+*.vlslock
+*.dpapi
+*.tmp
+LOCKED_README.txt
+*.lnk
+.env
+.env.*

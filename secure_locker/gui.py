@@ -1,0 +1,2097 @@
+"""Modern PySide6 + QtSvg desktop UI for SecureLocker matching the cloud-vault design."""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime
+import os
+from pathlib import Path
+import subprocess
+import sys
+from typing import Any, Callable
+
+sys.dont_write_bytecode = True
+
+from PySide6.QtCore import QObject, QRectF, Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QColor, QDragEnterEvent, QDropEvent, QFont, QImage, QKeySequence, QPainter, QPen, QPixmap, QShortcut
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QFileDialog,
+    QFrame,
+    QGraphicsDropShadowEffect,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QSizePolicy,
+    QStackedWidget,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .constants import APP_NAME, CONTAINER_EXT, MIN_PASSPHRASE_LEN, TOTP_PERIOD
+from .crypto_core import assess_passphrase_strength, totp_seconds_remaining
+from .icons import render_svg_icon, render_svg_pixmap
+from .qr_pure import generate_qr_matrix
+from .shortcuts import (
+    install_start_menu_shortcut,
+    pin_to_desktop,
+    sync_runtime_to_appdata,
+)
+from .theme import FONT_MONO, PALETTES, ThemePalette, build_qss
+from .vault import PendingPairing, PendingRecovery, VaultEngine
+
+
+def _format_bytes(size: int) -> str:
+    if size <= 0:
+        return "—"
+    value = float(size)
+    for unit in ("B", "KB", "MB", "GB"):
+        if value < 1024.0 or unit == "GB":
+            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024.0
+    return f"{size} B"
+
+
+def _format_modified(iso_str: str) -> str:
+    if not iso_str:
+        return "—"
+    try:
+        dt = datetime.strptime(iso_str, "%Y-%m-%dT%H:%M:%SZ")
+        return dt.strftime("%d %b, %H:%M")
+    except ValueError:
+        return iso_str[:16]
+
+
+def _render_qr_pixmap(uri: str, size: int = 160) -> QPixmap:
+    """Render pure-Python QR matrix into a crisp QPixmap with white quiet zone."""
+    mat = generate_qr_matrix(uri)
+    n = len(mat)
+    quiet = 2
+    total = n + quiet * 2
+    cell = max(3, size // total)
+    dim = cell * total
+    img = QImage(dim, dim, QImage.Format.Format_RGB32)
+    img.fill(QColor("#FFFFFF"))
+    painter = QPainter(img)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor("#0F172A"))
+    for r, row in enumerate(mat):
+        for c, dark in enumerate(row):
+            if dark:
+                painter.drawRect((c + quiet) * cell, (r + quiet) * cell, cell, cell)
+    painter.end()
+    return QPixmap.fromImage(img).scaled(
+        size, size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.FastTransformation
+    )
+
+
+class _Worker(QObject):
+    finished = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, fn: Callable[[], Any]) -> None:
+        super().__init__()
+        self._fn = fn
+
+    def run(self) -> None:
+        try:
+            res = self._fn()
+            self.finished.emit(res)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class _TotpRingWidget(QWidget):
+    """Crisp anti-aliased 30-second countdown ring."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFixedSize(36, 36)
+        self._remaining = TOTP_PERIOD
+        self._track_color = QColor("#E2E9F5")
+        self._ring_color = QColor("#1668E3")
+        self._warn_color = QColor("#D97706")
+        self._text_color = QColor("#0F172A")
+
+    def set_theme(self, p: ThemePalette) -> None:
+        self._track_color = QColor(p.border_subtle)
+        self._ring_color = QColor(p.accent_primary)
+        self._warn_color = QColor("#F59E0B")
+        self._text_color = QColor(p.text_primary)
+        self.update()
+
+    def set_remaining(self, seconds: int) -> None:
+        if seconds != self._remaining:
+            self._remaining = seconds
+            self.update()
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = QRectF(4, 4, 28, 28)
+
+        painter.setPen(QPen(self._track_color, 3.0))
+        painter.drawEllipse(rect)
+
+        frac = max(0.0, min(1.0, self._remaining / float(TOTP_PERIOD)))
+        color = self._warn_color if self._remaining <= 7 else self._ring_color
+        painter.setPen(QPen(color, 3.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        painter.drawArc(rect, 90 * 16, int(-360 * 16 * frac))
+
+        painter.setPen(self._text_color)
+        f = QFont(FONT_MONO, 8)
+        f.setBold(True)
+        painter.setFont(f)
+        painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, f"{self._remaining}")
+        painter.end()
+
+
+class _StrengthBarWidget(QWidget):
+    """Subtle 4-segment passphrase readiness indicator."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFixedHeight(4)
+        self._active = 0
+        self._color = QColor("#CBD5E1")
+        self._track = QColor("#E2E9F5")
+
+    def update_strength(self, pw: str, score: int, p: ThemePalette) -> None:
+        self._track = QColor(p.border_subtle)
+        if not pw:
+            self._active = 0
+            self._color = self._track
+        elif len(pw) < MIN_PASSPHRASE_LEN:
+            self._active = 1 if len(pw) < 6 else 2
+            self._color = QColor("#EF4444")
+        elif score < 85:
+            self._active = 3
+            self._color = QColor("#F59E0B")
+        else:
+            self._active = 4
+            self._color = QColor("#22C55E")
+        self.update()
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+        gap = 4.0
+        w = (self.width() - gap * 3.0) / 4.0
+        for i in range(4):
+            painter.setBrush(self._color if i < self._active else self._track)
+            painter.drawRoundedRect(QRectF(i * (w + gap), 0, w, self.height()), 2.0, 2.0)
+        painter.end()
+
+
+class _DropZoneFrame(QFrame):
+    """Dashed drop target accepting files, folders, and .vlslock containers."""
+
+    pathDropped = Signal(str)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("DropZone")
+        self.setAcceptDrops(True)
+        self.setProperty("dragActive", False)
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+            self.setProperty("dragActive", True)
+            self.style().unpolish(self)
+            self.style().polish(self)
+
+    def dragLeaveEvent(self, _event) -> None:
+        self.setProperty("dragActive", False)
+        self.style().unpolish(self)
+        self.style().polish(self)
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        self.setProperty("dragActive", False)
+        self.style().unpolish(self)
+        self.style().polish(self)
+        urls = event.mimeData().urls()
+        if urls:
+            local = urls[0].toLocalFile()
+            if local:
+                self.pathDropped.emit(local)
+
+
+class _PasswordBox(QFrame):
+    """Input container with embedded SVG eye visibility toggle."""
+
+    def __init__(self, placeholder: str = "", parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("InputBox")
+        self.setProperty("focused", False)
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(2, 0, 6, 0)
+        lay.setSpacing(2)
+
+        self.edit = QLineEdit()
+        self.edit.setObjectName("InnerLineEdit")
+        self.edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.edit.setPlaceholderText(placeholder)
+        self.edit.installEventFilter(self)
+
+        self.eye_btn = QPushButton()
+        self.eye_btn.setObjectName("IconBtn")
+        self.eye_btn.setFixedSize(26, 26)
+        self.eye_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.eye_btn.setToolTip("Show / hide passphrase")
+        self.eye_btn.clicked.connect(self._toggle)
+
+        lay.addWidget(self.edit, 1)
+        lay.addWidget(self.eye_btn)
+        self._visible = False
+        self._icon_color = "#64748B"
+
+    def eventFilter(self, obj, event) -> bool:
+        if obj is self.edit:
+            if event.type() == event.Type.FocusIn:
+                self.setProperty("focused", True)
+                self.style().unpolish(self)
+                self.style().polish(self)
+            elif event.type() == event.Type.FocusOut:
+                self.setProperty("focused", False)
+                self.style().unpolish(self)
+                self.style().polish(self)
+        return super().eventFilter(obj, event)
+
+    def _toggle(self) -> None:
+        self._visible = not self._visible
+        self.edit.setEchoMode(
+            QLineEdit.EchoMode.Normal if self._visible else QLineEdit.EchoMode.Password
+        )
+        self.eye_btn.setIcon(
+            render_svg_icon("eye_off" if self._visible else "eye", 15, self._icon_color)
+        )
+
+    def apply_theme(self, p: ThemePalette) -> None:
+        self._icon_color = p.icon_muted
+        self.eye_btn.setIcon(
+            render_svg_icon("eye_off" if self._visible else "eye", 15, self._icon_color)
+        )
+
+
+class SecureLockerWindow(QMainWindow):
+    """Main PySide6 window matching the airy cloud-vault UI with SVG icons and soft shadows."""
+
+    def __init__(
+        self,
+        *,
+        state_root: str | os.PathLike[str] | None = None,
+        initial_target: str | None = None,
+        theme_name: str = "light",
+    ) -> None:
+        super().__init__()
+        self.engine = VaultEngine(state_root=state_root)
+        self.palette: ThemePalette = PALETTES.get(theme_name, PALETTES["light"])
+        self._busy = False
+        self._target_path = ""
+        self._target_kind = "none"
+        self._active_nav = "vaults"
+        self._pending_pairing: PendingPairing | None = None
+        self._pending_recovery: PendingRecovery | None = None
+        self._vault_entries: list[dict[str, Any]] = []
+        self._vault_map: dict[str, str] = {}
+        self._thread: QThread | None = None
+        self._worker: _Worker | None = None
+        self._shadows: list[QGraphicsDropShadowEffect] = []
+
+        self.setWindowTitle(f"{APP_NAME} — Quick File & Folder Vault")
+        self.setWindowIcon(render_svg_icon("brand_shield", 32))
+        self.resize(1160, 700)
+        self.setMinimumSize(1020, 635)
+        self.setAcceptDrops(True)
+
+        self._build_ui()
+        self._setup_shortcuts()
+        self._apply_theme()
+        self._refresh_vaults()
+        self._refresh_activity()
+
+        if initial_target:
+            self.set_target_path(initial_target)
+
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._on_tick)
+        self._timer.start(250)
+
+    def _add_card_shadow(self, widget: QWidget) -> None:
+        eff = QGraphicsDropShadowEffect(widget)
+        eff.setBlurRadius(20)
+        eff.setOffset(0, 4)
+        r, g, b, a = self.palette.shadow_rgba
+        eff.setColor(QColor(r, g, b, a))
+        widget.setGraphicsEffect(eff)
+        self._shadows.append(eff)
+
+    def _build_ui(self) -> None:
+        root = QWidget()
+        root.setObjectName("CentralRoot")
+        self.setCentralWidget(root)
+
+        outer = QVBoxLayout(root)
+        outer.setContentsMargins(18, 14, 18, 14)
+        outer.setSpacing(12)
+
+        outer.addLayout(self._build_header())
+        outer.addWidget(self._build_dropzone())
+
+        body = QHBoxLayout()
+        body.setSpacing(14)
+        body.addWidget(self._build_sidebar())
+        body.addWidget(self._build_center_stack(), 1)
+        body.addWidget(self._build_right_inspector())
+        outer.addLayout(body, 1)
+
+        outer.addWidget(self._build_footer())
+
+    def _build_header(self) -> QHBoxLayout:
+        row = QHBoxLayout()
+        row.setSpacing(10)
+
+        self.brand_icon = QLabel()
+        self.brand_icon.setFixedSize(36, 36)
+        row.addWidget(self.brand_icon)
+
+        titles = QVBoxLayout()
+        titles.setSpacing(0)
+        t_lbl = QLabel(APP_NAME)
+        t_lbl.setObjectName("BrandTitle")
+        s_lbl = QLabel("Your Files. Always Secure.")
+        s_lbl.setObjectName("BrandSubtitle")
+        titles.addWidget(t_lbl)
+        titles.addWidget(s_lbl)
+        row.addLayout(titles)
+
+        row.addSpacing(12)
+
+        self.crypto_pill = QLabel("  AES-256-GCM • DPAPI • 2FA")
+        self.crypto_pill.setObjectName("CryptoPill")
+        self.crypto_pill_wrap = QFrame()
+        self.crypto_pill_wrap.setObjectName("StatusFooterCard")
+        cp_lay = QHBoxLayout(self.crypto_pill_wrap)
+        cp_lay.setContentsMargins(10, 5, 12, 5)
+        cp_lay.setSpacing(6)
+        self.crypto_pill_icon = QLabel()
+        cp_txt = QLabel("AES-256-GCM • DPAPI • 2FA")
+        cp_txt.setStyleSheet("font-size: 11px; font-weight: 600;")
+        cp_lay.addWidget(self.crypto_pill_icon)
+        cp_lay.addWidget(cp_txt)
+        row.addWidget(self.crypto_pill_wrap)
+
+        row.addStretch(1)
+
+        self.btn_pin_desktop = QPushButton("Pin Desktop")
+        self.btn_pin_desktop.setObjectName("HeaderPillBtn")
+        self.btn_pin_desktop.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_pin_desktop.clicked.connect(self._on_pin_desktop)
+
+        self.btn_start_menu = QPushButton("Start Menu")
+        self.btn_start_menu.setObjectName("HeaderPillBtn")
+        self.btn_start_menu.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_start_menu.clicked.connect(self._on_add_start_menu)
+
+        self.btn_sync = QPushButton("Sync")
+        self.btn_sync.setObjectName("HeaderPillBtn")
+        self.btn_sync.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_sync.clicked.connect(self._on_sync_app)
+
+        row.addWidget(self.btn_pin_desktop)
+        row.addWidget(self.btn_start_menu)
+        row.addWidget(self.btn_sync)
+
+        # Sun / Moon segmented theme toggle
+        theme_track = QFrame()
+        theme_track.setObjectName("ThemeTrack")
+        t_lay = QHBoxLayout(theme_track)
+        t_lay.setContentsMargins(3, 3, 3, 3)
+        t_lay.setSpacing(2)
+
+        self.btn_light_theme = QPushButton()
+        self.btn_light_theme.setObjectName("ThemeIconBtn")
+        self.btn_light_theme.setFixedSize(26, 24)
+        self.btn_light_theme.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_light_theme.setToolTip("Light theme")
+        self.btn_light_theme.clicked.connect(lambda: self._set_theme("light"))
+
+        self.btn_dark_theme = QPushButton()
+        self.btn_dark_theme.setObjectName("ThemeIconBtn")
+        self.btn_dark_theme.setFixedSize(26, 24)
+        self.btn_dark_theme.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_dark_theme.setToolTip("Dark theme")
+        self.btn_dark_theme.clicked.connect(lambda: self._set_theme("dark"))
+
+        t_lay.addWidget(self.btn_light_theme)
+        t_lay.addWidget(self.btn_dark_theme)
+        row.addWidget(theme_track)
+        return row
+
+    def _build_dropzone(self) -> QWidget:
+        wrap = QHBoxLayout()
+        wrap.setContentsMargins(0, 0, 0, 0)
+        wrap.setSpacing(8)
+
+        self.drop_zone = _DropZoneFrame()
+        self.drop_zone.pathDropped.connect(self.set_target_path)
+        dz_lay = QHBoxLayout(self.drop_zone)
+        dz_lay.setContentsMargins(14, 10, 12, 10)
+        dz_lay.setSpacing(10)
+
+        self.drop_icon = QLabel()
+        self.drop_label = QLabel("Drop files or folders here, or choose a target")
+        self.drop_label.setStyleSheet("font-size: 12.5px; font-weight: 500;")
+        self.drop_badge = QLabel("No target")
+        self.drop_badge.setObjectName("NeutralBadge")
+        self.drop_badge.hide()
+        self.btn_clear_target = QPushButton("Clear")
+        self.btn_clear_target.setObjectName("SmallPillBtn")
+        self.btn_clear_target.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_clear_target.clicked.connect(self.clear_target)
+        self.btn_clear_target.hide()
+
+        dz_lay.addWidget(self.drop_icon)
+        dz_lay.addWidget(self.drop_label, 1)
+        dz_lay.addWidget(self.drop_badge)
+        dz_lay.addWidget(self.btn_clear_target)
+
+        self.btn_choose_file = QPushButton("Choose file")
+        self.btn_choose_file.setObjectName("HeaderPillBtn")
+        self.btn_choose_file.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_choose_file.clicked.connect(self._browse_file)
+
+        self.btn_choose_folder = QPushButton("Choose folder")
+        self.btn_choose_folder.setObjectName("HeaderPillBtn")
+        self.btn_choose_folder.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_choose_folder.clicked.connect(self._browse_folder)
+
+        self.btn_open_vault = QPushButton("Open vault")
+        self.btn_open_vault.setObjectName("HeaderPillBtn")
+        self.btn_open_vault.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_open_vault.clicked.connect(self._browse_vault)
+
+        container = QWidget()
+        c_lay = QHBoxLayout(container)
+        c_lay.setContentsMargins(0, 0, 0, 0)
+        c_lay.setSpacing(8)
+        c_lay.addWidget(self.drop_zone, 1)
+        c_lay.addWidget(self.btn_choose_file)
+        c_lay.addWidget(self.btn_choose_folder)
+        c_lay.addWidget(self.btn_open_vault)
+        return container
+
+    def _build_sidebar(self) -> QWidget:
+        side = QWidget()
+        side.setFixedWidth(188)
+        lay = QVBoxLayout(side)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(4)
+
+        self._nav_buttons: dict[str, QPushButton] = {}
+        self._nav_badges: dict[str, QLabel] = {}
+
+        def _add_nav(key: str, label: str, with_badge: bool = False) -> None:
+            btn = QPushButton(f"  {label}")
+            btn.setObjectName("NavItemBtn")
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda: self._navigate(key))
+            if with_badge:
+                b_lay = QHBoxLayout(btn)
+                b_lay.setContentsMargins(8, 0, 8, 0)
+                b_lay.addStretch(1)
+                badge = QLabel("0")
+                badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                badge.setFixedSize(22, 18)
+                b_lay.addWidget(badge)
+                self._nav_badges[key] = badge
+            self._nav_buttons[key] = btn
+            lay.addWidget(btn)
+
+        _add_nav("workspace", "Workspace")
+        _add_nav("vaults", "Vaults", with_badge=True)
+        _add_nav("recent", "Recent", with_badge=True)
+        _add_nav("favorites", "Favorites", with_badge=True)
+        _add_nav("recovery", "Recovery")
+
+        lay.addSpacing(8)
+        tools_lbl = QLabel("Tools")
+        tools_lbl.setObjectName("SidebarGroupLabel")
+        lay.addWidget(tools_lbl)
+
+        _add_nav("pair", "Pair 2FA")
+        _add_nav("activity", "Activity Log")
+        _add_nav("settings", "Settings")
+
+        lay.addStretch(1)
+
+        # Bottom "All Systems Secure" status card
+        self.sys_card = QFrame()
+        self.sys_card.setObjectName("SurfaceCard")
+        self._add_card_shadow(self.sys_card)
+        sc_lay = QHBoxLayout(self.sys_card)
+        sc_lay.setContentsMargins(12, 10, 12, 10)
+        sc_lay.setSpacing(8)
+        self.sys_icon = QLabel()
+        sc_txt = QVBoxLayout()
+        sc_txt.setSpacing(1)
+        self.sys_title = QLabel("All Systems Secure")
+        self.sys_title.setStyleSheet("font-size: 11.5px; font-weight: 700;")
+        self.sys_sub = QLabel("● Ready to use")
+        self.sys_sub.setStyleSheet("font-size: 10.5px; color: #16A34A; font-weight: 600;")
+        sc_txt.addWidget(self.sys_title)
+        sc_txt.addWidget(self.sys_sub)
+        sc_lay.addWidget(self.sys_icon)
+        sc_lay.addLayout(sc_txt, 1)
+        lay.addWidget(self.sys_card)
+
+        return side
+
+    def _build_center_stack(self) -> QFrame:
+        self.center_card = QFrame()
+        self.center_card.setObjectName("SurfaceCard")
+        self._add_card_shadow(self.center_card)
+
+        c_lay = QVBoxLayout(self.center_card)
+        c_lay.setContentsMargins(0, 0, 0, 0)
+        self.center_stack = QStackedWidget()
+        c_lay.addWidget(self.center_stack)
+
+        self.page_vaults = self._build_vault_table_page()
+        self.page_pair = self._build_pair_page()
+        self.page_recover = self._build_recover_page()
+        self.page_activity = self._build_activity_page()
+        self.page_settings = self._build_settings_page()
+
+        for page in (
+            self.page_vaults,
+            self.page_pair,
+            self.page_recover,
+            self.page_activity,
+            self.page_settings,
+        ):
+            self.center_stack.addWidget(page)
+
+        return self.center_card
+
+    def _build_vault_table_page(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(12)
+
+        # Header
+        hdr = QHBoxLayout()
+        hdr.setSpacing(10)
+        self.ws_icon = QLabel()
+        hdr.addWidget(self.ws_icon)
+
+        t_col = QVBoxLayout()
+        t_col.setSpacing(1)
+        self.ws_title = QLabel("Vault Workspace")
+        self.ws_title.setObjectName("SectionHeading")
+        self.ws_sub = QLabel("Manage encrypted files and folders")
+        self.ws_sub.setObjectName("MutedLabel")
+        t_col.addWidget(self.ws_title)
+        t_col.addWidget(self.ws_sub)
+        hdr.addLayout(t_col)
+        hdr.addStretch(1)
+
+        self.ws_count_lbl = QLabel("0 items")
+        self.ws_count_lbl.setObjectName("MutedLabel")
+        hdr.addWidget(self.ws_count_lbl)
+
+        self.btn_add_vault = QPushButton(" Add to vault")
+        self.btn_add_vault.setObjectName("PrimaryBtn")
+        self.btn_add_vault.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_add_vault.clicked.connect(self._on_add_to_vault_clicked)
+        hdr.addWidget(self.btn_add_vault)
+        lay.addLayout(hdr)
+
+        # Search + Filter row
+        filt = QHBoxLayout()
+        filt.setSpacing(8)
+
+        search_box = QFrame()
+        search_box.setObjectName("InputBox")
+        sb_lay = QHBoxLayout(search_box)
+        sb_lay.setContentsMargins(10, 0, 6, 0)
+        sb_lay.setSpacing(4)
+        self.search_icon = QLabel()
+        self.search_edit = QLineEdit()
+        self.search_edit.setObjectName("InnerLineEdit")
+        self.search_edit.setPlaceholderText("Search vaults and files...")
+        self.search_edit.textChanged.connect(lambda _t: self._populate_table())
+        sb_lay.addWidget(self.search_icon)
+        sb_lay.addWidget(self.search_edit, 1)
+        filt.addWidget(search_box, 1)
+
+        self.filter_combo = QComboBox()
+        self.filter_combo.addItems(["All items", "Locked", "Unlocked", "Files", "Folders"])
+        self.filter_combo.setMinimumWidth(115)
+        self.filter_combo.currentTextChanged.connect(lambda _t: self._populate_table())
+        filt.addWidget(self.filter_combo)
+        lay.addLayout(filt)
+
+        # Vault Table
+        self.vault_table = QTableWidget(0, 6)
+        self.vault_table.setHorizontalHeaderLabels(
+            ["Name", "Type", "Size", "Modified", "Status", ""]
+        )
+        self.vault_table.verticalHeader().setVisible(False)
+        self.vault_table.setShowGrid(False)
+        self.vault_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.vault_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.vault_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.vault_table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+        hh = self.vault_table.horizontalHeader()
+        hh.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        hh.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        hh.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        hh.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        hh.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
+        self.vault_table.setColumnWidth(4, 112)
+        hh.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
+        self.vault_table.setColumnWidth(5, 34)
+        self.vault_table.itemClicked.connect(self._on_table_row_clicked)
+        lay.addWidget(self.vault_table, 1)
+
+        # Clean Empty State
+        self.empty_frame = QFrame()
+        self.empty_frame.setObjectName("DropZone")
+        ef_lay = QVBoxLayout(self.empty_frame)
+        ef_lay.setContentsMargins(24, 30, 24, 30)
+        ef_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        ef_lay.setSpacing(8)
+        self.empty_icon = QLabel()
+        self.empty_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        ef_title = QLabel("No vaults in this view yet")
+        ef_title.setStyleSheet("font-size: 14px; font-weight: 700;")
+        ef_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        ef_sub = QLabel(
+            "Pair Google Authenticator once, then drop any file or folder above to seal it with AES-256-GCM."
+        )
+        ef_sub.setObjectName("MutedLabel")
+        ef_sub.setWordWrap(True)
+        ef_sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        ef_btns = QHBoxLayout()
+        ef_btns.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        btn_ef_pair = QPushButton("Pair Authenticator")
+        btn_ef_pair.setObjectName("PrimaryBtn")
+        btn_ef_pair.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_ef_pair.clicked.connect(lambda: self._navigate("pair"))
+        btn_ef_pick = QPushButton("Choose file")
+        btn_ef_pick.setObjectName("SecondaryBtn")
+        btn_ef_pick.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_ef_pick.clicked.connect(self._browse_file)
+        ef_btns.addWidget(btn_ef_pair)
+        ef_btns.addWidget(btn_ef_pick)
+        ef_lay.addWidget(self.empty_icon)
+        ef_lay.addWidget(ef_title)
+        ef_lay.addWidget(ef_sub)
+        ef_lay.addLayout(ef_btns)
+        lay.addWidget(self.empty_frame)
+        self.empty_frame.hide()
+
+        return page
+
+    def _build_pair_page(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(20, 18, 20, 18)
+        lay.setSpacing(12)
+
+        title = QLabel("Pair Google Authenticator")
+        title.setObjectName("SectionHeading")
+        sub = QLabel("Bind a 160-bit TOTP seed to Windows DPAPI and generate a one-time recovery key.")
+        sub.setObjectName("MutedLabel")
+        lay.addWidget(title)
+        lay.addWidget(sub)
+
+        form = QVBoxLayout()
+        form.setSpacing(8)
+
+        r0 = QHBoxLayout()
+        l0 = QLabel("Vault label")
+        l0.setFixedWidth(120)
+        self.pair_label_edit = QLineEdit()
+        self.pair_label_edit.setPlaceholderText("e.g., Project Documents")
+        r0.addWidget(l0)
+        r0.addWidget(self.pair_label_edit, 1)
+        form.addLayout(r0)
+
+        r1 = QHBoxLayout()
+        l1 = QLabel("Passphrase")
+        l1.setFixedWidth(120)
+        self.pair_pass1_box = _PasswordBox(f"Minimum {MIN_PASSPHRASE_LEN} characters")
+        self.pair_pass1_box.edit.textChanged.connect(self._update_pair_validation)
+        r1.addWidget(l1)
+        r1.addWidget(self.pair_pass1_box, 1)
+        form.addLayout(r1)
+
+        r2 = QHBoxLayout()
+        l2 = QLabel("Confirm")
+        l2.setFixedWidth(120)
+        self.pair_pass2_box = _PasswordBox("Re-enter master passphrase")
+        self.pair_pass2_box.edit.textChanged.connect(self._update_pair_validation)
+        r2.addWidget(l2)
+        r2.addWidget(self.pair_pass2_box, 1)
+        form.addLayout(r2)
+        lay.addLayout(form)
+
+        self.pair_val_lbl = QLabel(
+            f"Enter and confirm a passphrase ({MIN_PASSPHRASE_LEN}+ characters)."
+        )
+        self.pair_val_lbl.setObjectName("NeutralBadge")
+        lay.addWidget(self.pair_val_lbl)
+
+        self.btn_pair_gen = QPushButton("1. Generate Setup Key & QR")
+        self.btn_pair_gen.setObjectName("PrimaryBtn")
+        self.btn_pair_gen.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_pair_gen.setEnabled(False)
+        self.btn_pair_gen.clicked.connect(self._on_pair_generate)
+        lay.addWidget(self.btn_pair_gen, 0, Qt.AlignmentFlag.AlignLeft)
+
+        qr_row = QHBoxLayout()
+        qr_row.setSpacing(16)
+        self.pair_qr_lbl = QLabel("QR preview")
+        self.pair_qr_lbl.setFixedSize(158, 158)
+        self.pair_qr_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.pair_qr_lbl.setStyleSheet(
+            "background: #FFFFFF; border: 1px solid #CBD5E1; border-radius: 10px; color: #64748B;"
+        )
+        qr_row.addWidget(self.pair_qr_lbl)
+
+        qr_right = QVBoxLayout()
+        qr_right.setSpacing(8)
+        qr_right.addWidget(QLabel("Manual Base32 setup key"))
+        b_row = QHBoxLayout()
+        self.pair_b32_edit = QLineEdit()
+        self.pair_b32_edit.setReadOnly(True)
+        self.pair_b32_edit.setFont(QFont(FONT_MONO, 9))
+        btn_copy_b32 = QPushButton("Copy")
+        btn_copy_b32.setObjectName("SmallPillBtn")
+        btn_copy_b32.clicked.connect(
+            lambda: self._copy_text(self.pair_b32_edit.text(), "Setup key")
+        )
+        b_row.addWidget(self.pair_b32_edit, 1)
+        b_row.addWidget(btn_copy_b32)
+        qr_right.addLayout(b_row)
+
+        o_row = QHBoxLayout()
+        self.pair_otp_edit = QLineEdit()
+        self.pair_otp_edit.setPlaceholderText("6-digit code")
+        self.pair_otp_edit.setMaxLength(6)
+        self.pair_otp_edit.setFixedWidth(120)
+        self.pair_otp_edit.returnPressed.connect(self._on_pair_complete)
+        self.btn_pair_complete = QPushButton("2. Verify & Seal DPAPI")
+        self.btn_pair_complete.setObjectName("PrimaryBtn")
+        self.btn_pair_complete.setEnabled(False)
+        self.btn_pair_complete.clicked.connect(self._on_pair_complete)
+        o_row.addWidget(self.pair_otp_edit)
+        o_row.addWidget(self.btn_pair_complete)
+        o_row.addStretch(1)
+        qr_right.addLayout(o_row)
+
+        qr_right.addWidget(QLabel("One-time Emergency Recovery Key (save offline)"))
+        rec_row = QHBoxLayout()
+        self.pair_rec_edit = QLineEdit()
+        self.pair_rec_edit.setReadOnly(True)
+        self.pair_rec_edit.setFont(QFont(FONT_MONO, 9))
+        btn_copy_rec = QPushButton("Copy")
+        btn_copy_rec.setObjectName("SmallPillBtn")
+        btn_copy_rec.clicked.connect(
+            lambda: self._copy_text(self.pair_rec_edit.text(), "Recovery key")
+        )
+        rec_row.addWidget(self.pair_rec_edit, 1)
+        rec_row.addWidget(btn_copy_rec)
+        qr_right.addLayout(rec_row)
+
+        qr_row.addLayout(qr_right, 1)
+        lay.addLayout(qr_row)
+        lay.addStretch(1)
+        return page
+
+    def _build_recover_page(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(20, 18, 20, 18)
+        lay.setSpacing(12)
+
+        title = QLabel("Disaster Recovery")
+        title.setObjectName("SectionHeading")
+        sub = QLabel(
+            "Restore Windows DPAPI auth state and re-pair 2FA using your SLK-REC-... Recovery Key."
+        )
+        sub.setObjectName("MutedLabel")
+        lay.addWidget(title)
+        lay.addWidget(sub)
+
+        r1 = QHBoxLayout()
+        l1 = QLabel("Container")
+        l1.setFixedWidth(120)
+        self.rec_container_edit = QLineEdit()
+        self.rec_container_edit.setPlaceholderText("Path to .vlslock container")
+        self.rec_container_edit.textChanged.connect(self._update_recovery_validation)
+        btn_rec_browse = QPushButton("Browse")
+        btn_rec_browse.setObjectName("SecondaryBtn")
+        btn_rec_browse.clicked.connect(self._browse_recovery_vault)
+        r1.addWidget(l1)
+        r1.addWidget(self.rec_container_edit, 1)
+        r1.addWidget(btn_rec_browse)
+        lay.addLayout(r1)
+
+        r2 = QHBoxLayout()
+        l2 = QLabel("Recovery key")
+        l2.setFixedWidth(120)
+        self.rec_key_edit = QLineEdit()
+        self.rec_key_edit.setFont(QFont(FONT_MONO, 9))
+        self.rec_key_edit.setPlaceholderText("SLK-REC-XXXX-XXXX-...")
+        self.rec_key_edit.textChanged.connect(self._update_recovery_validation)
+        r2.addWidget(l2)
+        r2.addWidget(self.rec_key_edit, 1)
+        lay.addLayout(r2)
+
+        r3 = QHBoxLayout()
+        l3 = QLabel("Passphrase")
+        l3.setFixedWidth(120)
+        self.rec_pass_box = _PasswordBox("Master passphrase")
+        self.rec_pass_box.edit.textChanged.connect(self._update_recovery_validation)
+        r3.addWidget(l3)
+        r3.addWidget(self.rec_pass_box, 1)
+        lay.addLayout(r3)
+
+        self.rec_val_lbl = QLabel("Select a .vlslock container, recovery key, and passphrase.")
+        self.rec_val_lbl.setObjectName("NeutralBadge")
+        lay.addWidget(self.rec_val_lbl)
+
+        self.btn_rec_begin = QPushButton("1. Unwrap Key & Generate New 2FA QR")
+        self.btn_rec_begin.setObjectName("PrimaryBtn")
+        self.btn_rec_begin.setEnabled(False)
+        self.btn_rec_begin.clicked.connect(self._on_recover_begin)
+        lay.addWidget(self.btn_rec_begin, 0, Qt.AlignmentFlag.AlignLeft)
+
+        qr_row = QHBoxLayout()
+        qr_row.setSpacing(16)
+        self.rec_qr_lbl = QLabel("New QR")
+        self.rec_qr_lbl.setFixedSize(158, 158)
+        self.rec_qr_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.rec_qr_lbl.setStyleSheet(
+            "background: #FFFFFF; border: 1px solid #CBD5E1; border-radius: 10px; color: #64748B;"
+        )
+        qr_row.addWidget(self.rec_qr_lbl)
+
+        qr_right = QVBoxLayout()
+        qr_right.setSpacing(8)
+        qr_right.addWidget(QLabel("New Base32 setup key"))
+        b_row = QHBoxLayout()
+        self.rec_b32_edit = QLineEdit()
+        self.rec_b32_edit.setReadOnly(True)
+        self.rec_b32_edit.setFont(QFont(FONT_MONO, 9))
+        btn_copy = QPushButton("Copy")
+        btn_copy.setObjectName("SmallPillBtn")
+        btn_copy.clicked.connect(
+            lambda: self._copy_text(self.rec_b32_edit.text(), "New setup key")
+        )
+        b_row.addWidget(self.rec_b32_edit, 1)
+        b_row.addWidget(btn_copy)
+        qr_right.addLayout(b_row)
+
+        o_row = QHBoxLayout()
+        self.rec_otp_edit = QLineEdit()
+        self.rec_otp_edit.setPlaceholderText("6-digit code")
+        self.rec_otp_edit.setMaxLength(6)
+        self.rec_otp_edit.setFixedWidth(120)
+        self.rec_otp_edit.returnPressed.connect(self._on_recover_complete)
+        self.btn_rec_complete = QPushButton("2. Restore DPAPI State")
+        self.btn_rec_complete.setObjectName("PrimaryBtn")
+        self.btn_rec_complete.setEnabled(False)
+        self.btn_rec_complete.clicked.connect(self._on_recover_complete)
+        o_row.addWidget(self.rec_otp_edit)
+        o_row.addWidget(self.btn_rec_complete)
+        o_row.addStretch(1)
+        qr_right.addLayout(o_row)
+
+        qr_row.addLayout(qr_right, 1)
+        lay.addLayout(qr_row)
+        lay.addStretch(1)
+        return page
+
+    def _build_activity_page(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(20, 18, 20, 18)
+        lay.setSpacing(10)
+
+        hdr = QHBoxLayout()
+        t = QLabel("Activity Log")
+        t.setObjectName("SectionHeading")
+        hdr.addWidget(t)
+        hdr.addStretch(1)
+        btn_ref = QPushButton("Refresh")
+        btn_ref.setObjectName("SmallPillBtn")
+        btn_ref.clicked.connect(self._refresh_activity)
+        hdr.addWidget(btn_ref)
+        lay.addLayout(hdr)
+
+        self.activity_table = QTableWidget(0, 4)
+        self.activity_table.setHorizontalHeaderLabels(["Timestamp (UTC)", "Action", "Vault", "Details"])
+        self.activity_table.verticalHeader().setVisible(False)
+        self.activity_table.setShowGrid(False)
+        self.activity_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        hh = self.activity_table.horizontalHeader()
+        hh.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        hh.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        hh.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        hh.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        lay.addWidget(self.activity_table, 1)
+        return page
+
+    def _build_settings_page(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(20, 18, 20, 18)
+        lay.setSpacing(12)
+
+        t = QLabel("Settings & Shortcuts")
+        t.setObjectName("SectionHeading")
+        lay.addWidget(t)
+
+        state_lbl = QLabel(f"DPAPI & Index Location: {self.engine.store.root}")
+        state_lbl.setObjectName("MutedLabel")
+        state_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        lay.addWidget(state_lbl)
+
+        self.chk_readme = QCheckBox("Write LOCKED_README.txt and 1-click folder shortcut when locking directories")
+        self.chk_readme.setChecked(True)
+        lay.addWidget(self.chk_readme)
+
+        row = QHBoxLayout()
+        b1 = QPushButton("Pin Desktop Shortcut")
+        b1.setObjectName("SecondaryBtn")
+        b1.clicked.connect(self._on_pin_desktop)
+        b2 = QPushButton("Add Start Menu Shortcut")
+        b2.setObjectName("SecondaryBtn")
+        b2.clicked.connect(self._on_add_start_menu)
+        b3 = QPushButton("Sync Runtime to AppData")
+        b3.setObjectName("SecondaryBtn")
+        b3.clicked.connect(self._on_sync_app)
+        row.addWidget(b1)
+        row.addWidget(b2)
+        row.addWidget(b3)
+        row.addStretch(1)
+        lay.addLayout(row)
+        lay.addStretch(1)
+        return page
+
+    def _build_right_inspector(self) -> QWidget:
+        col = QWidget()
+        col.setFixedWidth(324)
+        lay = QVBoxLayout(col)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(10)
+
+        # Card 1: Security & Access
+        self.sec_card = QFrame()
+        self.sec_card.setObjectName("SurfaceCard")
+        self._add_card_shadow(self.sec_card)
+        s_lay = QHBoxLayout(self.sec_card)
+        s_lay.setContentsMargins(14, 12, 14, 12)
+        s_lay.setSpacing(10)
+        self.sec_icon = QLabel()
+        s_col = QVBoxLayout()
+        s_col.setSpacing(4)
+        sec_title = QLabel("Security & Access")
+        sec_title.setObjectName("CardTitle")
+        badge_row = QHBoxLayout()
+        badge_row.setSpacing(8)
+        self.sec_pill = QLabel("Vault Protected")
+        self.sec_pill.setObjectName("GreenBadge")
+        self.sec_verified_lbl = QLabel("Last verified: Just now")
+        self.sec_verified_lbl.setObjectName("MutedLabel")
+        badge_row.addWidget(self.sec_pill)
+        badge_row.addWidget(self.sec_verified_lbl, 1)
+        s_col.addWidget(sec_title)
+        s_col.addLayout(badge_row)
+        s_lay.addWidget(self.sec_icon)
+        s_lay.addLayout(s_col, 1)
+        lay.addWidget(self.sec_card)
+
+        # Card 2: Lock / Unlock / Verify
+        self.action_card = QFrame()
+        self.action_card.setObjectName("SurfaceCard")
+        self._add_card_shadow(self.action_card)
+        a_lay = QVBoxLayout(self.action_card)
+        a_lay.setContentsMargins(14, 12, 14, 14)
+        a_lay.setSpacing(9)
+
+        a_hdr = QHBoxLayout()
+        self.action_lock_icon = QLabel()
+        a_title = QLabel("Lock / Unlock / Verify")
+        a_title.setObjectName("CardTitle")
+        self.btn_help = QPushButton()
+        self.btn_help.setObjectName("IconBtn")
+        self.btn_help.setFixedSize(22, 22)
+        self.btn_help.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_help.setToolTip(
+            "Select a plaintext file/folder to lock, or a .vlslock archive to unlock or verify."
+        )
+        self.btn_help.clicked.connect(
+            lambda: QMessageBox.information(
+                self,
+                APP_NAME,
+                "1. Choose a target file, folder, or .vlslock container.\n"
+                "2. Enter your master passphrase (12+ chars).\n"
+                "3. For Unlock or Verify, enter the live 6-digit Google Authenticator code.",
+            )
+        )
+        a_hdr.addWidget(self.action_lock_icon)
+        a_hdr.addWidget(a_title)
+        a_hdr.addStretch(1)
+        a_hdr.addWidget(self.btn_help)
+        a_lay.addLayout(a_hdr)
+
+        r_v = QHBoxLayout()
+        lbl_v = QLabel("Vault")
+        lbl_v.setFixedWidth(74)
+        self.vault_combo = QComboBox()
+        r_v.addWidget(lbl_v)
+        r_v.addWidget(self.vault_combo, 1)
+        a_lay.addLayout(r_v)
+
+        r_p = QHBoxLayout()
+        lbl_p = QLabel("Passphrase")
+        lbl_p.setFixedWidth(74)
+        self.pass_box = _PasswordBox("Minimum 12 characters")
+        self.pass_box.edit.textChanged.connect(self._update_action_controls)
+        self.pass_box.edit.returnPressed.connect(self._on_enter_in_action)
+        r_p.addWidget(lbl_p)
+        r_p.addWidget(self.pass_box, 1)
+        a_lay.addLayout(r_p)
+
+        r_m = QHBoxLayout()
+        spacer_m = QLabel("")
+        spacer_m.setFixedWidth(74)
+        self.strength_bar = _StrengthBarWidget()
+        self.pass_ready_lbl = QLabel("Min 12 chars")
+        self.pass_ready_lbl.setObjectName("MutedLabel")
+        r_m.addWidget(spacer_m)
+        r_m.addWidget(self.strength_bar, 1)
+        r_m.addWidget(self.pass_ready_lbl)
+        a_lay.addLayout(r_m)
+
+        r_o = QHBoxLayout()
+        lbl_o = QLabel("2FA Code")
+        lbl_o.setFixedWidth(74)
+        self.otp_edit = QLineEdit()
+        self.otp_edit.setPlaceholderText("Enter 6-digit code")
+        self.otp_edit.setMaxLength(6)
+        self.otp_edit.setFont(QFont(FONT_MONO, 10))
+        self.otp_edit.textChanged.connect(self._update_action_controls)
+        self.otp_edit.returnPressed.connect(self._on_enter_in_action)
+        self.totp_ring = _TotpRingWidget()
+        r_o.addWidget(lbl_o)
+        r_o.addWidget(self.otp_edit, 1)
+        r_o.addWidget(self.totp_ring)
+        a_lay.addLayout(r_o)
+
+        self.chk_keep_source = QCheckBox("Keep source files")
+        a_lay.addWidget(self.chk_keep_source)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        self.btn_lock = QPushButton(" Lock Target")
+        self.btn_lock.setObjectName("PrimaryBtn")
+        self.btn_lock.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_lock.clicked.connect(self._on_lock)
+
+        self.btn_unlock = QPushButton(" Unlock Vault")
+        self.btn_unlock.setObjectName("PrimaryBtn")
+        self.btn_unlock.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_unlock.clicked.connect(self._on_unlock)
+
+        self.btn_verify = QPushButton(" Verify")
+        self.btn_verify.setObjectName("SecondaryBtn")
+        self.btn_verify.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_verify.clicked.connect(self._on_verify)
+
+        btn_row.addWidget(self.btn_lock, 1)
+        btn_row.addWidget(self.btn_unlock, 1)
+        btn_row.addWidget(self.btn_verify)
+        a_lay.addLayout(btn_row)
+
+        self.busy_bar = QProgressBar()
+        self.busy_bar.setRange(0, 0)
+        self.busy_bar.hide()
+        a_lay.addWidget(self.busy_bar)
+
+        lay.addWidget(self.action_card)
+
+        # Card 3: Two-factor authentication
+        self.tfa_card = QFrame()
+        self.tfa_card.setObjectName("SurfaceCard")
+        self._add_card_shadow(self.tfa_card)
+        t_lay = QVBoxLayout(self.tfa_card)
+        t_lay.setContentsMargins(14, 11, 14, 11)
+        t_lay.setSpacing(6)
+        t_hdr = QHBoxLayout()
+        self.tfa_icon = QLabel()
+        t_title = QLabel("Two-factor authentication")
+        t_title.setObjectName("CardTitle")
+        t_hdr.addWidget(self.tfa_icon)
+        t_hdr.addWidget(t_title, 1)
+        t_lay.addLayout(t_hdr)
+
+        t_bot = QHBoxLayout()
+        self.tfa_check_icon = QLabel()
+        self.tfa_status_lbl = QLabel("Authenticator paired")
+        self.tfa_status_lbl.setStyleSheet("font-size: 11.5px; font-weight: 500;")
+        btn_manage_2fa = QPushButton("Manage 2FA")
+        btn_manage_2fa.setObjectName("SmallPillBtn")
+        btn_manage_2fa.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_manage_2fa.clicked.connect(lambda: self._navigate("pair"))
+        t_bot.addWidget(self.tfa_check_icon)
+        t_bot.addWidget(self.tfa_status_lbl, 1)
+        t_bot.addWidget(btn_manage_2fa)
+        t_lay.addLayout(t_bot)
+        lay.addWidget(self.tfa_card)
+
+        # Card 4: Recovery
+        self.rec_card = QFrame()
+        self.rec_card.setObjectName("SurfaceCard")
+        self._add_card_shadow(self.rec_card)
+        rc_lay = QVBoxLayout(self.rec_card)
+        rc_lay.setContentsMargins(14, 11, 14, 11)
+        rc_lay.setSpacing(6)
+        rc_hdr = QHBoxLayout()
+        self.rec_icon = QLabel()
+        rc_title = QLabel("Recovery")
+        rc_title.setObjectName("CardTitle")
+        rc_hdr.addWidget(self.rec_icon)
+        rc_hdr.addWidget(rc_title, 1)
+        rc_lay.addLayout(rc_hdr)
+
+        rc_bot = QHBoxLayout()
+        rc_sub = QLabel("Recovery key stored offline")
+        rc_sub.setObjectName("MutedLabel")
+        btn_view_rec = QPushButton("View recovery options")
+        btn_view_rec.setObjectName("SmallPillBtn")
+        btn_view_rec.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_view_rec.clicked.connect(lambda: self._navigate("recovery"))
+        rc_bot.addWidget(rc_sub, 1)
+        rc_bot.addWidget(btn_view_rec)
+        rc_lay.addLayout(rc_bot)
+        lay.addWidget(self.rec_card)
+
+        lay.addStretch(1)
+        return col
+
+    def _build_footer(self) -> QFrame:
+        self.footer_card = QFrame()
+        self.footer_card.setObjectName("StatusFooterCard")
+        f_lay = QHBoxLayout(self.footer_card)
+        f_lay.setContentsMargins(14, 7, 14, 7)
+
+        self.footer_status = QLabel("●  Ready • All local files remain encrypted")
+        self.footer_status.setStyleSheet("font-size: 11.5px; font-weight: 500;")
+        hints = QLabel("Ctrl+1 Workspace   |   Ctrl+2 2FA   |   Ctrl+, Settings")
+        hints.setObjectName("MutedLabel")
+
+        f_lay.addWidget(self.footer_status, 1)
+        f_lay.addWidget(hints)
+        return self.footer_card
+
+    def _setup_shortcuts(self) -> None:
+        QShortcut(QKeySequence("Ctrl+1"), self, activated=lambda: self._navigate("workspace"))
+        QShortcut(QKeySequence("Ctrl+2"), self, activated=lambda: self._navigate("pair"))
+        QShortcut(QKeySequence("Ctrl+,"), self, activated=lambda: self._navigate("settings"))
+        QShortcut(
+            QKeySequence("Ctrl+T"),
+            self,
+            activated=lambda: self._set_theme(
+                "dark" if self.palette.name == "light" else "light"
+            ),
+        )
+
+    # ---- Drag & Drop on Window ----
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        urls = event.mimeData().urls()
+        if urls:
+            local = urls[0].toLocalFile()
+            if local:
+                self.set_target_path(local)
+
+    # ---- Theme & Icons ----
+
+    def _set_theme(self, name: str) -> None:
+        self.palette = PALETTES[name]
+        self._apply_theme()
+
+    def _apply_theme(self) -> None:
+        p = self.palette
+        hints = QApplication.styleHints()
+        if hasattr(hints, "setColorScheme"):
+            hints.setColorScheme(
+                Qt.ColorScheme.Light if p.name == "light" else Qt.ColorScheme.Dark
+            )
+        self.setStyleSheet(build_qss(p))
+
+        for eff in self._shadows:
+            r, g, b, a = p.shadow_rgba
+            eff.setColor(QColor(r, g, b, a))
+
+        self.brand_icon.setPixmap(render_svg_pixmap("brand_shield", 36))
+        self.crypto_pill_icon.setPixmap(render_svg_pixmap("shield_check_green", 16))
+        self.btn_pin_desktop.setIcon(render_svg_icon("pin", 14, p.accent_primary))
+        self.btn_start_menu.setIcon(render_svg_icon("workspace", 14, p.text_primary))
+        self.btn_sync.setIcon(render_svg_icon("refresh", 14, p.text_primary))
+
+        self.btn_light_theme.setProperty("active", p.name == "light")
+        self.btn_dark_theme.setProperty("active", p.name == "dark")
+        for b in (self.btn_light_theme, self.btn_dark_theme):
+            b.style().unpolish(b)
+            b.style().polish(b)
+        self.btn_light_theme.setIcon(
+            render_svg_icon("sun", 14, "#F59E0B" if p.name == "light" else p.icon_muted)
+        )
+        self.btn_dark_theme.setIcon(
+            render_svg_icon("moon", 14, "#60A5FA" if p.name == "dark" else p.icon_muted)
+        )
+
+        self.drop_icon.setPixmap(render_svg_pixmap("folder_blue", 20))
+        self.btn_choose_file.setIcon(render_svg_icon("file", 15, p.icon_muted))
+        self.btn_choose_folder.setIcon(render_svg_icon("folder_plus", 15, p.icon_muted))
+        self.btn_open_vault.setIcon(render_svg_icon("folder_lock", 15, p.icon_muted))
+
+        self.ws_icon.setPixmap(render_svg_pixmap("folder_blue", 24))
+        self.empty_icon.setPixmap(render_svg_pixmap("folder_blue", 36))
+        self.search_icon.setPixmap(render_svg_pixmap("search", 15, p.icon_muted))
+        self.btn_add_vault.setIcon(render_svg_icon("plus", 14, "#FFFFFF"))
+
+        self.sec_icon.setPixmap(render_svg_pixmap("shield_check_soft", 28))
+        self.action_lock_icon.setPixmap(render_svg_pixmap("lock", 16, p.accent_primary))
+        self.btn_help.setIcon(render_svg_icon("help", 15, p.icon_muted))
+        self.tfa_icon.setPixmap(render_svg_pixmap("shield_check", 16, p.accent_primary))
+        self.tfa_check_icon.setPixmap(render_svg_pixmap("shield_check_green", 15))
+        self.rec_icon.setPixmap(render_svg_pixmap("history", 16, p.icon_muted))
+        self.sys_icon.setPixmap(render_svg_pixmap("shield_check_green", 24))
+
+        self.btn_lock.setIcon(render_svg_icon("lock", 14, "#FFFFFF"))
+        self.btn_unlock.setIcon(render_svg_icon("unlock", 14, "#FFFFFF"))
+        self.btn_verify.setIcon(render_svg_icon("check", 14, p.text_primary))
+
+        self.pass_box.apply_theme(p)
+        self.pair_pass1_box.apply_theme(p)
+        self.pair_pass2_box.apply_theme(p)
+        self.rec_pass_box.apply_theme(p)
+        self.totp_ring.set_theme(p)
+        self._update_nav_icons()
+        self._update_action_controls()
+
+    def _update_nav_icons(self) -> None:
+        p = self.palette
+        icon_map = {
+            "workspace": "workspace",
+            "vaults": "lock",
+            "recent": "clock",
+            "favorites": "star",
+            "recovery": "shield",
+            "pair": "shield_check",
+            "activity": "activity",
+            "settings": "settings",
+        }
+        for key, btn in self._nav_buttons.items():
+            active = key == self._active_nav
+            btn.setProperty("active", active)
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+            btn.setIcon(
+                render_svg_icon(icon_map[key], 16, "#FFFFFF" if active else p.icon_muted)
+            )
+            if key in self._nav_badges:
+                badge = self._nav_badges[key]
+                if active:
+                    badge.setStyleSheet(
+                        "background: rgba(255,255,255,0.22); color: #FFFFFF; "
+                        "border-radius: 9px; font-size: 11px; font-weight: 700;"
+                    )
+                else:
+                    badge.setStyleSheet(
+                        f"background: {p.bg_card_alt}; color: {p.text_muted}; "
+                        "border-radius: 9px; font-size: 11px; font-weight: 700;"
+                    )
+
+    # ---- Navigation ----
+
+    def _navigate(self, key: str) -> None:
+        self._active_nav = key
+        self._update_nav_icons()
+        if key in ("workspace", "vaults", "recent", "favorites"):
+            self.center_stack.setCurrentWidget(self.page_vaults)
+            titles = {
+                "workspace": ("Vault Workspace", "Manage encrypted files and folders"),
+                "vaults": ("All Vaults", "Encrypted containers and paired paths"),
+                "recent": ("Recent Activity", "Most recently locked or unlocked vaults"),
+                "favorites": ("Favorite Vaults", "Quick-access starred vaults"),
+            }
+            t, s = titles[key]
+            self.ws_title.setText(t)
+            self.ws_sub.setText(s)
+            self._populate_table()
+        elif key == "recovery":
+            self.center_stack.setCurrentWidget(self.page_recover)
+            self._update_recovery_validation()
+        elif key == "pair":
+            self.center_stack.setCurrentWidget(self.page_pair)
+            self._update_pair_validation()
+        elif key == "activity":
+            self._refresh_activity()
+            self.center_stack.setCurrentWidget(self.page_activity)
+        elif key == "settings":
+            self.center_stack.setCurrentWidget(self.page_settings)
+
+    # ---- Vault Data & Table ----
+
+    def _refresh_vaults(self, select_vault_id: str | None = None) -> None:
+        self._vault_entries = self.engine.list_vaults()
+        self._vault_map.clear()
+
+        current_text = self.vault_combo.currentText()
+        self.vault_combo.clear()
+        target_idx = -1
+        needs_rec = 0
+
+        for idx, item in enumerate(self._vault_entries):
+            vid = item["vault_id"]
+            label = item.get("label") or vid
+            dpapi_ok = bool(item.get("dpapi_state_present"))
+            if not dpapi_ok:
+                needs_rec += 1
+            disp = f"{label} ({'Ready' if dpapi_ok else 'Needs Recovery'})"
+            # Disambiguate duplicate labels
+            if disp in self._vault_map:
+                disp = f"{label} [{vid[-6:]}]"
+            self._vault_map[disp] = vid
+            self.vault_combo.addItem(disp)
+            if select_vault_id and vid == select_vault_id:
+                target_idx = idx
+
+        if target_idx >= 0:
+            self.vault_combo.setCurrentIndex(target_idx)
+        elif current_text in self._vault_map:
+            self.vault_combo.setCurrentText(current_text)
+
+        total = len(self._vault_entries)
+        favs = sum(1 for v in self._vault_entries if v.get("favorite"))
+        self._nav_badges["vaults"].setText(str(total))
+        self._nav_badges["recent"].setText(str(min(total, 10)))
+        self._nav_badges["favorites"].setText(str(favs))
+
+        if total == 0:
+            self.tfa_status_lbl.setText("No authenticator paired")
+            self.sec_pill.setText("Not Paired")
+            self.sec_pill.setObjectName("NeutralBadge")
+            self.sys_title.setText("Setup Needed")
+            self.sys_sub.setText("● Pair 2FA to begin")
+            self.sys_sub.setStyleSheet("font-size: 10.5px; color: #D97706; font-weight: 600;")
+        elif needs_rec > 0:
+            self.tfa_status_lbl.setText(f"{needs_rec} vault(s) need recovery")
+            self.sec_pill.setText("Needs Recovery")
+            self.sec_pill.setObjectName("AmberBadge")
+            self.sys_title.setText("Recovery Available")
+            self.sys_sub.setText("● Restore DPAPI key")
+            self.sys_sub.setStyleSheet("font-size: 10.5px; color: #D97706; font-weight: 600;")
+        else:
+            self.tfa_status_lbl.setText("Authenticator paired")
+            self.sec_pill.setText("Vault Protected")
+            self.sec_pill.setObjectName("GreenBadge")
+            self.sys_title.setText("All Systems Secure")
+            self.sys_sub.setText("● Ready to use")
+            self.sys_sub.setStyleSheet("font-size: 10.5px; color: #16A34A; font-weight: 600;")
+        self.sec_pill.style().unpolish(self.sec_pill)
+        self.sec_pill.style().polish(self.sec_pill)
+
+        latest_ver = max(
+            (v.get("last_verified_utc", "") for v in self._vault_entries), default=""
+        )
+        self.sec_verified_lbl.setText(
+            f"Verified: {_format_modified(latest_ver)}" if latest_ver else "Local DPAPI sealed"
+        )
+        self._populate_table()
+
+    def _populate_table(self) -> None:
+        p = self.palette
+        query = self.search_edit.text().strip().lower()
+        filt = self.filter_combo.currentText()
+
+        rows = list(self._vault_entries)
+        if self._active_nav == "favorites":
+            rows = [r for r in rows if r.get("favorite")]
+        elif self._active_nav == "recent":
+            rows.sort(key=lambda r: r.get("updated_utc", ""), reverse=True)
+            rows = rows[:10]
+
+        filtered: list[dict[str, Any]] = []
+        for item in rows:
+            label = (item.get("label") or item["vault_id"]).lower()
+            path = (item.get("container_path") or item.get("target_path") or "").lower()
+            if query and query not in label and query not in path:
+                continue
+            status = item.get("status", "paired")
+            mode = item.get("mode", "")
+            if filt == "Locked" and status != "locked":
+                continue
+            if filt == "Unlocked" and status != "unlocked":
+                continue
+            if filt == "Files" and mode != "file":
+                continue
+            if filt == "Folders" and mode != "folder":
+                continue
+            filtered.append(item)
+
+        self.ws_count_lbl.setText(f"{len(filtered)} item{'s' if len(filtered) != 1 else ''}")
+
+        if not filtered:
+            self.vault_table.hide()
+            self.empty_frame.show()
+            return
+
+        self.empty_frame.hide()
+        self.vault_table.show()
+        self.vault_table.clearContents()
+        self.vault_table.setRowCount(0)
+        self.vault_table.setRowCount(len(filtered))
+
+        for r_idx, item in enumerate(filtered):
+            self.vault_table.setRowHeight(r_idx, 44)
+            vid = item["vault_id"]
+            label = item.get("label") or vid
+            mode = item.get("mode") or "vault"
+            status = item.get("status") or "paired"
+            dpapi_ok = bool(item.get("dpapi_state_present"))
+            size_b = int(item.get("size_bytes") or 0)
+            entry_cnt = int(item.get("entry_count") or 0)
+            modified = _format_modified(item.get("updated_utc", ""))
+
+            # Column 0: Icon + Name
+            name_cell = QWidget()
+            nc_lay = QHBoxLayout(name_cell)
+            nc_lay.setContentsMargins(6, 2, 6, 2)
+            nc_lay.setSpacing(8)
+            icon_lbl = QLabel()
+            if mode == "folder":
+                icon_lbl.setPixmap(render_svg_pixmap("folder_yellow", 20))
+            elif label.lower().endswith(".pdf"):
+                icon_lbl.setPixmap(render_svg_pixmap("file_pdf", 20))
+            elif status == "locked":
+                icon_lbl.setPixmap(render_svg_pixmap("file_vault", 20))
+            else:
+                icon_lbl.setPixmap(render_svg_pixmap("file_doc", 20))
+            txt_lbl = QLabel(label)
+            txt_lbl.setStyleSheet(
+                f"font-weight: 600; color: {p.accent_primary if mode == 'folder' else p.text_primary};"
+            )
+            nc_lay.addWidget(icon_lbl)
+            nc_lay.addWidget(txt_lbl, 1)
+            if item.get("favorite"):
+                star_lbl = QLabel()
+                star_lbl.setPixmap(render_svg_pixmap("star_filled", 13))
+                nc_lay.addWidget(star_lbl)
+            self.vault_table.setCellWidget(r_idx, 0, name_cell)
+
+            # Store vid in hidden item on col 1
+            type_str = "Folder" if mode == "folder" else ("File" if mode == "file" else "Vault")
+            type_item = QTableWidgetItem(type_str)
+            type_item.setData(Qt.ItemDataRole.UserRole, vid)
+            self.vault_table.setItem(r_idx, 1, type_item)
+
+            size_str = f"{entry_cnt} items" if (mode == "folder" and entry_cnt) else _format_bytes(size_b)
+            self.vault_table.setItem(r_idx, 2, QTableWidgetItem(size_str))
+            self.vault_table.setItem(r_idx, 3, QTableWidgetItem(modified))
+
+            # Column 4: Status Badge Pill
+            pill_wrap = QWidget()
+            pw_lay = QHBoxLayout(pill_wrap)
+            pw_lay.setContentsMargins(4, 4, 4, 4)
+            pw_lay.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            badge = QFrame()
+            badge.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+            b_lay = QHBoxLayout(badge)
+            b_lay.setContentsMargins(9, 3, 10, 3)
+            b_lay.setSpacing(5)
+            b_icon = QLabel()
+            if not dpapi_ok:
+                badge.setStyleSheet(
+                    f"background-color: {p.amber_pill_bg}; border-radius: 10px;"
+                )
+                b_txt = QLabel("Recover")
+                b_txt.setStyleSheet(f"color: {p.amber_pill_fg}; font-size: 11px; font-weight: 600;")
+                b_icon.setPixmap(render_svg_pixmap("shield", 12, p.amber_pill_fg))
+            elif status == "locked":
+                badge.setStyleSheet(
+                    f"background-color: {p.green_pill_bg}; border-radius: 10px;"
+                )
+                b_txt = QLabel("Locked")
+                b_txt.setStyleSheet(f"color: {p.green_pill_fg}; font-size: 11px; font-weight: 600;")
+                b_icon.setPixmap(render_svg_pixmap("shield_check_green", 13))
+            else:
+                badge.setStyleSheet(
+                    f"background-color: {p.bg_card_alt}; border: 1px solid {p.border_subtle}; border-radius: 10px;"
+                )
+                b_txt = QLabel(status.capitalize())
+                b_txt.setStyleSheet(f"color: {p.text_secondary}; font-size: 11px; font-weight: 600;")
+                b_icon.setPixmap(render_svg_pixmap("unlock", 12, p.icon_muted))
+            b_txt.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+            b_lay.addWidget(b_icon)
+            b_lay.addWidget(b_txt)
+            pw_lay.addWidget(badge)
+            self.vault_table.setCellWidget(r_idx, 4, pill_wrap)
+
+            # Column 5: Action menu button
+            more_btn = QPushButton()
+            more_btn.setObjectName("IconBtn")
+            more_btn.setFixedSize(26, 26)
+            more_btn.setIcon(render_svg_icon("more", 15, p.icon_muted))
+            more_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            more_btn.clicked.connect(lambda _chk=False, v=item, btn=more_btn: self._show_row_menu(v, btn))
+            self.vault_table.setCellWidget(r_idx, 5, more_btn)
+
+    def _on_table_row_clicked(self, item: QTableWidgetItem) -> None:
+        row = item.row()
+        type_item = self.vault_table.item(row, 1)
+        if not type_item:
+            return
+        vid = type_item.data(Qt.ItemDataRole.UserRole)
+        entry = next((v for v in self._vault_entries if v["vault_id"] == vid), None)
+        if not entry:
+            return
+        self._select_vault_in_combo(vid)
+        candidate = entry.get("container_path") or entry.get("target_path") or ""
+        if candidate and Path(candidate).exists():
+            self.set_target_path(candidate)
+
+    def _show_row_menu(self, entry: dict[str, Any], anchor: QPushButton) -> None:
+        vid = entry["vault_id"]
+        menu = QMenu(self)
+        act_load = menu.addAction("Load into action panel")
+        fav_label = "Remove from Favorites" if entry.get("favorite") else "Add to Favorites"
+        act_fav = menu.addAction(fav_label)
+        act_open = menu.addAction("Show in Explorer")
+
+        chosen = menu.exec(anchor.mapToGlobal(anchor.rect().bottomLeft()))
+        if chosen == act_load:
+            self._select_vault_in_combo(vid)
+            cand = entry.get("container_path") or entry.get("target_path") or ""
+            if cand and Path(cand).exists():
+                self.set_target_path(cand)
+        elif chosen == act_fav:
+            self.engine.store.set_favorite(vid, not bool(entry.get("favorite")))
+            self._refresh_vaults(select_vault_id=vid)
+        elif chosen == act_open:
+            cand = entry.get("container_path") or entry.get("target_path") or ""
+            if cand and Path(cand).exists() and os.name == "nt":
+                subprocess.Popen(["explorer", "/select,", str(Path(cand).resolve())])
+
+    def _select_vault_in_combo(self, vid: str) -> None:
+        for disp, mapped in self._vault_map.items():
+            if mapped == vid:
+                self.vault_combo.setCurrentText(disp)
+                return
+
+    def _refresh_activity(self) -> None:
+        items = self.engine.store.load_activity()
+        self.activity_table.setRowCount(len(items))
+        for idx, row in enumerate(items):
+            self.activity_table.setRowHeight(idx, 32)
+            self.activity_table.setItem(
+                idx, 0, QTableWidgetItem(_format_modified(row.get("timestamp", "")))
+            )
+            self.activity_table.setItem(idx, 1, QTableWidgetItem(row.get("action", "")))
+            self.activity_table.setItem(idx, 2, QTableWidgetItem(row.get("label", "")))
+            self.activity_table.setItem(idx, 3, QTableWidgetItem(row.get("detail", "")))
+
+    # ---- Target & Controls ----
+
+    def set_target_path(self, path_str: str) -> None:
+        self._target_path = path_str.strip()
+        if not self._target_path:
+            self.clear_target()
+            return
+
+        p = Path(self._target_path)
+        self.drop_label.setText(self._target_path)
+        self.drop_badge.show()
+        self.btn_clear_target.show()
+
+        if p.is_file() and p.name.endswith(CONTAINER_EXT):
+            self._target_kind = "vault"
+            self.drop_badge.setText("Locked Vault (.vlslock)")
+            self.drop_badge.setObjectName("GreenBadge")
+            self.rec_container_edit.setText(str(p))
+            try:
+                info = self.engine.inspect_container(p)
+                self._select_vault_in_combo(info["vault_id"])
+            except Exception:
+                pass
+        elif p.is_file():
+            self._target_kind = "file"
+            self.drop_badge.setText("Single File")
+            self.drop_badge.setObjectName("NeutralBadge")
+            matched = self.engine.store.find_vault_for_path(p)
+            if matched:
+                self._select_vault_in_combo(matched)
+        elif p.is_dir():
+            self._target_kind = "folder"
+            self.drop_badge.setText("Folder")
+            self.drop_badge.setObjectName("NeutralBadge")
+            matched = self.engine.store.find_vault_for_path(p)
+            if matched:
+                self._select_vault_in_combo(matched)
+            if not self.pair_label_edit.text().strip():
+                self.pair_label_edit.setText(p.name or str(p))
+        else:
+            self._target_kind = "none"
+            self.drop_badge.setText("Not Found")
+            self.drop_badge.setObjectName("AmberBadge")
+
+        self.drop_badge.style().unpolish(self.drop_badge)
+        self.drop_badge.style().polish(self.drop_badge)
+        self._update_action_controls()
+
+    def clear_target(self) -> None:
+        self._target_path = ""
+        self._target_kind = "none"
+        self.drop_label.setText("Drop files or folders here, or choose a target")
+        self.drop_badge.hide()
+        self.btn_clear_target.hide()
+        self._update_action_controls()
+
+    def _update_action_controls(self) -> None:
+        pw = self.pass_box.edit.text()
+        label, score = assess_passphrase_strength(pw)
+        self.pass_ready_lbl.setText(f"Min {MIN_PASSPHRASE_LEN} chars" if not pw else label)
+        self.strength_bar.update_strength(pw, score, self.palette)
+
+        p = Path(self._target_path) if self._target_path else None
+        is_container = bool(p and p.is_file() and p.name.endswith(CONTAINER_EXT))
+        is_plain = bool(p and p.exists() and not is_container)
+        pw_ok = len(pw) >= MIN_PASSPHRASE_LEN
+        otp_digits = "".join(c for c in self.otp_edit.text() if c.isdigit())
+        otp_ok = len(otp_digits) == 6
+
+        if is_container:
+            self.btn_lock.hide()
+            self.btn_unlock.show()
+        else:
+            self.btn_unlock.hide()
+            self.btn_lock.show()
+            if self._target_kind == "file":
+                self.btn_lock.setText(" Lock File")
+            elif self._target_kind == "folder":
+                self.btn_lock.setText(" Lock Folder")
+            else:
+                self.btn_lock.setText(" Lock Target")
+
+        self.btn_lock.setEnabled(not self._busy and is_plain and pw_ok)
+        self.btn_unlock.setEnabled(not self._busy and is_container and pw_ok and otp_ok)
+        self.btn_verify.setEnabled(not self._busy and is_container and pw_ok and otp_ok)
+
+    def _update_pair_validation(self) -> None:
+        p1 = self.pair_pass1_box.edit.text()
+        p2 = self.pair_pass2_box.edit.text()
+        if not p1 and not p2:
+            self.pair_val_lbl.setText(
+                f"Enter and confirm a passphrase ({MIN_PASSPHRASE_LEN}+ characters)."
+            )
+            self.pair_val_lbl.setObjectName("NeutralBadge")
+            self.btn_pair_gen.setEnabled(False)
+        elif len(p1) < MIN_PASSPHRASE_LEN:
+            self.pair_val_lbl.setText(
+                f"Add {MIN_PASSPHRASE_LEN - len(p1)} more character(s) to reach 12."
+            )
+            self.pair_val_lbl.setObjectName("AmberBadge")
+            self.btn_pair_gen.setEnabled(False)
+        elif p1 != p2:
+            self.pair_val_lbl.setText("Passphrases do not match yet.")
+            self.pair_val_lbl.setObjectName("AmberBadge")
+            self.btn_pair_gen.setEnabled(False)
+        else:
+            self.pair_val_lbl.setText(f"Passphrases match ({len(p1)} chars) — ready to generate QR.")
+            self.pair_val_lbl.setObjectName("GreenBadge")
+            self.btn_pair_gen.setEnabled(True)
+        self.pair_val_lbl.style().unpolish(self.pair_val_lbl)
+        self.pair_val_lbl.style().polish(self.pair_val_lbl)
+
+    def _update_recovery_validation(self) -> None:
+        c = self.rec_container_edit.text().strip()
+        k = self.rec_key_edit.text().strip()
+        pw = self.rec_pass_box.edit.text()
+        if not c:
+            self.rec_val_lbl.setText("Select a .vlslock container, recovery key, and passphrase.")
+            self.rec_val_lbl.setObjectName("NeutralBadge")
+            self.btn_rec_begin.setEnabled(False)
+        elif not k:
+            self.rec_val_lbl.setText("Paste your one-time SLK-REC-... Emergency Recovery Key.")
+            self.rec_val_lbl.setObjectName("NeutralBadge")
+            self.btn_rec_begin.setEnabled(False)
+        elif len(pw) < MIN_PASSPHRASE_LEN:
+            self.rec_val_lbl.setText(f"Enter master passphrase ({MIN_PASSPHRASE_LEN}+ characters).")
+            self.rec_val_lbl.setObjectName("AmberBadge")
+            self.btn_rec_begin.setEnabled(False)
+        else:
+            self.rec_val_lbl.setText("Recovery inputs complete — click Unwrap Key.")
+            self.rec_val_lbl.setObjectName("GreenBadge")
+            self.btn_rec_begin.setEnabled(True)
+        self.rec_val_lbl.style().unpolish(self.rec_val_lbl)
+        self.rec_val_lbl.style().polish(self.rec_val_lbl)
+
+    def _on_tick(self) -> None:
+        self.totp_ring.set_remaining(totp_seconds_remaining())
+
+    def _on_enter_in_action(self) -> None:
+        if self.btn_unlock.isVisible() and self.btn_unlock.isEnabled():
+            self._on_unlock()
+        elif self.btn_lock.isVisible() and self.btn_lock.isEnabled():
+            self._on_lock()
+
+    def _browse_file(self) -> None:
+        chosen, _ = QFileDialog.getOpenFileName(self, "Select File to Lock")
+        if chosen:
+            self.set_target_path(chosen)
+
+    def _browse_folder(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(self, "Select Folder to Lock")
+        if chosen:
+            self.set_target_path(chosen)
+
+    def _browse_vault(self) -> None:
+        chosen, _ = QFileDialog.getOpenFileName(
+            self,
+            "Open Encrypted Vault",
+            "",
+            f"SecureLocker Vault (*{CONTAINER_EXT});;All Files (*.*)",
+        )
+        if chosen:
+            self.set_target_path(chosen)
+
+    def _browse_recovery_vault(self) -> None:
+        chosen, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select Vault Container to Recover",
+            "",
+            f"SecureLocker Vault (*{CONTAINER_EXT});;All Files (*.*)",
+        )
+        if chosen:
+            self.rec_container_edit.setText(chosen)
+
+    def _on_add_to_vault_clicked(self) -> None:
+        if self._target_path and Path(self._target_path).exists():
+            self.pass_box.edit.setFocus()
+            self._set_footer("Enter your master passphrase on the right to seal the selected target.")
+        else:
+            self._browse_file()
+
+    def _copy_text(self, value: str, label: str) -> None:
+        if not value:
+            return
+        QApplication.clipboard().setText(value)
+        self._set_footer(f"Copied {label} to clipboard.")
+
+    def _set_footer(self, text: str, tone: str = "ok") -> None:
+        dot_color = {"ok": "#22C55E", "busy": "#F59E0B", "error": "#EF4444"}.get(tone, "#22C55E")
+        self.footer_status.setText(f"●  {text}")
+        self.footer_status.setStyleSheet(
+            f"font-size: 11.5px; font-weight: 500; color: {self.palette.text_secondary};"
+        )
+        if tone == "error":
+            self.footer_status.setStyleSheet("font-size: 11.5px; font-weight: 600; color: #DC2626;")
+
+    # ---- Background Thread Execution ----
+
+    def _run_bg(self, fn: Callable[[], Any], on_ok: Callable[[Any], None], busy_msg: str) -> None:
+        if self._busy:
+            return
+        self._busy = True
+        self.busy_bar.show()
+        self._update_action_controls()
+        self._set_footer(busy_msg, tone="busy")
+
+        self._thread = QThread(self)
+        self._worker = _Worker(fn)
+        self._worker.moveToThread(self._thread)
+        self._thread.started.connect(self._worker.run)
+
+        def _cleanup() -> None:
+            self._busy = False
+            self.busy_bar.hide()
+            self._update_action_controls()
+            if self._thread:
+                self._thread.quit()
+                self._thread.wait()
+
+        def _ok(res: Any) -> None:
+            _cleanup()
+            on_ok(res)
+
+        def _err(msg: str) -> None:
+            _cleanup()
+            self._set_footer(msg, tone="error")
+            QMessageBox.critical(self, APP_NAME, msg)
+
+        self._worker.finished.connect(_ok)
+        self._worker.failed.connect(_err)
+        self._thread.start()
+
+    # ---- Vault Actions ----
+
+    def _selected_vault_id(self) -> str | None:
+        return self._vault_map.get(self.vault_combo.currentText())
+
+    def _on_lock(self) -> None:
+        target = self._target_path
+        pw = self.pass_box.edit.text()
+        vid = self._selected_vault_id()
+        keep = self.chk_keep_source.isChecked()
+        readme = self.chk_readme.isChecked()
+
+        def _do():
+            return self.engine.lock(
+                target,
+                passphrase=pw,
+                vault_id=vid,
+                keep_plaintext=keep,
+                create_folder_artifacts=readme,
+            )
+
+        def _done(res: dict[str, Any]) -> None:
+            self.pass_box.edit.clear()
+            self.set_target_path(res["container_path"])
+            self._refresh_vaults(select_vault_id=res["vault_id"])
+            self._refresh_activity()
+            self._set_footer(f"Locked {res['entry_count']} entries • All local files remain encrypted.")
+            QMessageBox.information(
+                self,
+                APP_NAME,
+                f"Sealed and verified!\n\nContainer: {res['container_path']}\n"
+                f"Entries: {res['entry_count']}\nSHA-256: {res['manifest_sha256'][:16]}...",
+            )
+
+        self._run_bg(_do, _done, "Deriving keys, compressing, encrypting, and self-verifying...")
+
+    def _on_unlock(self) -> None:
+        container = self._target_path
+        pw = self.pass_box.edit.text()
+        otp = self.otp_edit.text().strip()
+        keep = self.chk_keep_source.isChecked()
+
+        def _do():
+            return self.engine.unlock(
+                container, passphrase=pw, otp_code=otp, keep_vault=keep
+            )
+
+        def _done(res: dict[str, Any]) -> None:
+            self.pass_box.edit.clear()
+            self.otp_edit.clear()
+            self.set_target_path(res["restored_path"])
+            self._refresh_vaults(select_vault_id=res["vault_id"])
+            self._refresh_activity()
+            self._set_footer(f"Unlocked to {res['restored_path']}.")
+            QMessageBox.information(
+                self,
+                APP_NAME,
+                f"Unlocked successfully!\n\nRestored: {res['restored_path']}\nEntries: {res['entry_count']}",
+            )
+
+        self._run_bg(_do, _done, "Verifying 2FA + passphrase and restoring files...")
+
+    def _on_verify(self) -> None:
+        container = self._target_path
+        pw = self.pass_box.edit.text()
+        otp = self.otp_edit.text().strip()
+
+        def _do():
+            return self.engine.verify(container, passphrase=pw, otp_code=otp)
+
+        def _done(res: dict[str, Any]) -> None:
+            self.otp_edit.clear()
+            self._refresh_vaults(select_vault_id=res["vault_id"])
+            self._refresh_activity()
+            self._set_footer(
+                f"Verified {res['chunk_count']} chunks • SHA-256 {res['manifest_sha256'][:12]}..."
+            )
+            QMessageBox.information(
+                self,
+                APP_NAME,
+                f"Container integrity 100% verified!\n\nEntries: {res['entry_count']}\n"
+                f"Chunks: {res['chunk_count']}\nSHA-256: {res['manifest_sha256']}",
+            )
+
+        self._run_bg(_do, _done, "Verifying 2FA, AES-256-GCM tags, EOF, and SHA-256...")
+
+    def _on_pair_generate(self) -> None:
+        pw1 = self.pair_pass1_box.edit.text()
+        pw2 = self.pair_pass2_box.edit.text()
+        if pw1 != pw2 or len(pw1) < MIN_PASSPHRASE_LEN:
+            return
+        label = self.pair_label_edit.text().strip() or None
+        target = self._target_path or None
+
+        def _do():
+            return self.engine.begin_pairing(passphrase=pw1, target_path=target, label=label)
+
+        def _done(pending: PendingPairing) -> None:
+            self._pending_pairing = pending
+            self.pair_b32_edit.setText(pending.totp_secret_b32)
+            self.pair_rec_edit.clear()
+            self.pair_qr_lbl.setPixmap(_render_qr_pixmap(pending.otpauth_uri, 152))
+            self.btn_pair_complete.setEnabled(True)
+            self.pair_otp_edit.setFocus()
+            self._set_footer("Scan QR in Google Authenticator and enter the 6-digit code.")
+
+        self._run_bg(_do, _done, "Generating TOTP secret and stretching passphrase...")
+
+    def _on_pair_complete(self) -> None:
+        if not self._pending_pairing:
+            return
+        pending = self._pending_pairing
+        otp = self.pair_otp_edit.text().strip()
+
+        def _do():
+            return self.engine.complete_pairing(pending, otp)
+
+        def _done(res: dict[str, Any]) -> None:
+            self._pending_pairing = None
+            self.pair_pass1_box.edit.clear()
+            self.pair_pass2_box.edit.clear()
+            self.pair_otp_edit.clear()
+            self.pair_rec_edit.setText(res["recovery_key"])
+            self.btn_pair_complete.setEnabled(False)
+            self._refresh_vaults(select_vault_id=res["vault_id"])
+            self._refresh_activity()
+            self._set_footer(f"Vault '{res['label']}' paired and sealed to Windows DPAPI.")
+            QMessageBox.warning(
+                self,
+                APP_NAME,
+                "Pairing complete!\n\nSave your one-time Emergency Recovery Key offline now:\n\n"
+                f"{res['recovery_key']}",
+            )
+
+        self._run_bg(_do, _done, "Verifying live OTP and sealing DPAPI auth state...")
+
+    def _on_recover_begin(self) -> None:
+        c = self.rec_container_edit.text().strip()
+        k = self.rec_key_edit.text().strip()
+        pw = self.rec_pass_box.edit.text()
+
+        def _do():
+            return self.engine.begin_recovery(c, recovery_key=k, passphrase=pw)
+
+        def _done(pending: PendingRecovery) -> None:
+            self._pending_recovery = pending
+            self.rec_b32_edit.setText(pending.totp_secret_b32)
+            self.rec_qr_lbl.setPixmap(_render_qr_pixmap(pending.otpauth_uri, 152))
+            self.btn_rec_complete.setEnabled(True)
+            self.rec_otp_edit.setFocus()
+            self._set_footer("Recovery key verified. Scan new QR and enter 6-digit code.")
+
+        self._run_bg(_do, _done, "Unwrapping recovery key and verifying container...")
+
+    def _on_recover_complete(self) -> None:
+        if not self._pending_recovery:
+            return
+        pending = self._pending_recovery
+        otp = self.rec_otp_edit.text().strip()
+
+        def _do():
+            return self.engine.complete_recovery(pending, otp)
+
+        def _done(res: dict[str, Any]) -> None:
+            self._pending_recovery = None
+            self.rec_key_edit.clear()
+            self.rec_pass_box.edit.clear()
+            self.rec_otp_edit.clear()
+            self.btn_rec_complete.setEnabled(False)
+            self._refresh_vaults(select_vault_id=res["vault_id"])
+            self._refresh_activity()
+            self._set_footer(f"Recovered DPAPI state for vault {res['vault_id']}.")
+            QMessageBox.information(
+                self,
+                APP_NAME,
+                f"Recovery complete! You can now unlock {res['container_path']}.",
+            )
+
+        self._run_bg(_do, _done, "Verifying new OTP and restoring DPAPI state...")
+
+    def _on_pin_desktop(self) -> None:
+        try:
+            lnk = pin_to_desktop(self.engine.store.root)
+            self._set_footer(f"Pinned shortcut to Desktop: {lnk}")
+            QMessageBox.information(self, APP_NAME, f"Desktop shortcut created:\n{lnk}")
+        except Exception as exc:
+            QMessageBox.critical(self, APP_NAME, str(exc))
+
+    def _on_add_start_menu(self) -> None:
+        try:
+            lnk = install_start_menu_shortcut(self.engine.store.root)
+            self._set_footer(f"Created Start Menu shortcut: {lnk}")
+            QMessageBox.information(self, APP_NAME, f"Start Menu shortcut created:\n{lnk}")
+        except Exception as exc:
+            QMessageBox.critical(self, APP_NAME, str(exc))
+
+    def _on_sync_app(self) -> None:
+        try:
+            app_dir = sync_runtime_to_appdata(self.engine.store.root)
+            self._set_footer(f"Synced app runtime to {app_dir}")
+            QMessageBox.information(self, APP_NAME, f"Runtime synced to:\n{app_dir}")
+        except Exception as exc:
+            QMessageBox.critical(self, APP_NAME, str(exc))
+
+
+# Alias for backward compatibility in imports
+SecureLockerApp = SecureLockerWindow
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="secure-locker-gui", add_help=True)
+    parser.add_argument(
+        "--target", default=None, help="Pre-populate target file, folder, or .vlslock."
+    )
+    parser.add_argument(
+        "--state-dir", default=None, help="Override SecureLocker state directory."
+    )
+    parser.add_argument(
+        "--theme", choices=("light", "dark"), default="light", help="Initial UI color theme."
+    )
+    args = parser.parse_args(argv)
+
+    app = QApplication.instance() or QApplication(sys.argv)
+    win = SecureLockerWindow(
+        state_root=args.state_dir, initial_target=args.target, theme_name=args.theme
+    )
+    win.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
