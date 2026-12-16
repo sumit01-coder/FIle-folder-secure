@@ -822,7 +822,7 @@ class SecureLockerWindow(QMainWindow):
         self.pair_val_lbl.setObjectName("NeutralBadge")
         lay.addWidget(self.pair_val_lbl)
 
-        self.btn_pair_gen = QPushButton("1. Generate Setup Key & QR")
+        self.btn_pair_gen = QPushButton("1. Generate Setup Key && QR")
         self.btn_pair_gen.setObjectName("PrimaryBtn")
         self.btn_pair_gen.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_pair_gen.setEnabled(False)
@@ -861,7 +861,7 @@ class SecureLockerWindow(QMainWindow):
         self.pair_otp_edit.setMaxLength(6)
         self.pair_otp_edit.setFixedWidth(120)
         self.pair_otp_edit.returnPressed.connect(self._on_pair_complete)
-        self.btn_pair_complete = QPushButton("2. Verify & Seal DPAPI")
+        self.btn_pair_complete = QPushButton("2. Verify && Seal DPAPI")
         self.btn_pair_complete.setObjectName("PrimaryBtn")
         self.btn_pair_complete.setEnabled(False)
         self.btn_pair_complete.clicked.connect(self._on_pair_complete)
@@ -942,7 +942,7 @@ class SecureLockerWindow(QMainWindow):
         self.rec_val_lbl.setObjectName("NeutralBadge")
         lay.addWidget(self.rec_val_lbl)
 
-        self.btn_rec_begin = QPushButton("1. Unwrap Key & Generate New 2FA QR")
+        self.btn_rec_begin = QPushButton("1. Unwrap Key && Generate New 2FA QR")
         self.btn_rec_begin.setObjectName("PrimaryBtn")
         self.btn_rec_begin.setEnabled(False)
         self.btn_rec_begin.clicked.connect(self._on_recover_begin)
@@ -1483,6 +1483,8 @@ class SecureLockerWindow(QMainWindow):
         self.totp_ring.set_theme(p)
         self._update_nav_icons()
         self._update_action_controls()
+        if hasattr(self, "vault_table") and self._vault_entries:
+            self._populate_table()
 
     def _update_nav_icons(self) -> None:
         p = self.palette
@@ -1579,6 +1581,8 @@ class SecureLockerWindow(QMainWindow):
             self.vault_combo.setCurrentIndex(target_idx)
         elif current_text in self._vault_map:
             self.vault_combo.setCurrentText(current_text)
+        elif self.vault_combo.count() > 0:
+            self.vault_combo.setCurrentIndex(0)
 
         total = len(self._vault_entries)
         favs = sum(1 for v in self._vault_entries if v.get("favorite"))
