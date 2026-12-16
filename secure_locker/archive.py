@@ -573,6 +573,7 @@ def unseal_container_to_dest(
     dest_dir: Path,
     dek: bytes | bytearray,
     keep_vault: bool = False,
+    pre_promote_hook: Callable[[], None] | None = None,
 ) -> tuple[dict[str, Any], Path]:
     """Verify, decrypt, and safely extract a VLSVLT01 container to destination."""
     header, header_sha256, payload_offset = read_container_header(container_path)
@@ -626,6 +627,9 @@ def unseal_container_to_dest(
                 os.utime(d_path, (mtime, mtime))
             except OSError:
                 pass
+
+        if pre_promote_hook is not None:
+            pre_promote_hook()
 
         # Promote verified files from staging into final dest_dir
         if target_mode == "file":

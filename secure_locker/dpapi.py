@@ -6,12 +6,14 @@ import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass, asdict
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 from typing import Any
 
-from .constants import get_state_root
+from .constants import BACKUPS_DIR_NAME, CONTAINER_EXT, SETTINGS_FILE_NAME, get_state_root
 from .exceptions import DpapiError
 
 CRYPTPROTECT_UI_FORBIDDEN = 0x01
@@ -170,8 +172,10 @@ class VaultStateStore:
     def __init__(self, state_root: str | os.PathLike[str] | None = None) -> None:
         self.root = get_state_root(state_root)
         self.vaults_dir = self.root / "vaults"
+        self.backups_dir = self.root / BACKUPS_DIR_NAME
         self.index_path = self.root / "index.json"
         self.activity_path = self.root / "activity.json"
+        self.settings_path = self.root / SETTINGS_FILE_NAME
 
     def _vault_file(self, vault_id: str) -> Path:
         safe_id = "".join(ch for ch in vault_id if ch.isalnum() or ch in ("-", "_"))
@@ -256,6 +260,9 @@ class VaultStateStore:
         size_bytes: int | None = None,
         favorite: bool | None = None,
         last_verified_utc: str | None = None,
+        delete_guard: bool | None = None,
+        backup_path: str | None = None,
+        backup_sha256: str | None = None,
     ) -> None:
         """Create or update a non-secret vault entry in index.json."""
         index = self.load_index()
@@ -281,6 +288,15 @@ class VaultStateStore:
                 last_verified_utc
                 if last_verified_utc is not None
                 else existing.get("last_verified_utc", "")
+            ),
+            "delete_guard": bool(
+                delete_guard if delete_guard is not None else existing.get("delete_guard", False)
+            ),
+            "backup_path": (
+                backup_path if backup_path is not None else existing.get("backup_path", "")
+            ),
+            "backup_sha256": (
+                backup_sha256 if backup_sha256 is not None else existing.get("backup_sha256", "")
             ),
             "created_utc": existing.get("created_utc", now),
             "updated_utc": now,
@@ -320,6 +336,74 @@ class VaultStateStore:
         )
         raw = json.dumps(items[:100], indent=2).encode("utf-8")
         atomic_write_bytes(self.activity_path, raw)
+
+    def get_backup_path(self, vault_id: str) -> Path:
+        """Return the out-of-folder shadow backup container path for vault_id."""
+        safe_id = "".join(ch for ch in vault_id if ch.isalnum() or ch in ("-", "_"))
+        if not safe_id or safe_id != vault_id:
+            raise DpapiError(f"Invalid vault_id: {vault_id!r}")
+        return self.backups_dir / f"{safe_id}{CONTAINER_EXT}"
+
+    def save_shadow_backup(self, vault_id: str, container_path: Path) -> tuple[Path, str]:
+        """Atomically stream-copy encrypted container to %LOCALAPPDATA% backups dir."""
+        dst = self.get_backup_path(vault_id)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dst.with_name(f".{dst.name}.{os.getpid()}.tmp")
+        hasher = hashlib.sha256()
+        try:
+            with open(container_path, "rb") as src_f, open(tmp, "wb") as dst_f:
+                while True:
+                    chunk = src_f.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    hasher.update(chunk)
+                    dst_f.write(chunk)
+                dst_f.flush()
+                os.fsync(dst_f.fileno())
+            os.replace(tmp, dst)
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+        return dst, hasher.hexdigest()
+
+    def remove_shadow_backup(self, vault_id: str) -> None:
+        """Delete shadow backup container when a vault is cleanly unlocked."""
+        try:
+            bp = self.get_backup_path(vault_id)
+        except DpapiError:
+            return
+        if bp.is_file():
+            try:
+                bp.unlink()
+            except OSError:
+                pass
+
+    def load_settings(self) -> dict[str, Any]:
+        """Load persistent non-secret UI/protection settings."""
+        defaults = {
+            "enable_delete_guard": True,
+            "enable_shadow_backup": True,
+            "keep_backup_after_unlock": False,
+        }
+        if not self.settings_path.is_file():
+            return defaults
+        try:
+            data = json.loads(self.settings_path.read_text(encoding="utf-8"))
+        except Exception:
+            return defaults
+        if not isinstance(data, dict):
+            return defaults
+        for k, v in defaults.items():
+            data.setdefault(k, v)
+        return data
+
+    def save_settings(self, settings: dict[str, Any]) -> None:
+        """Atomically persist UI/protection settings."""
+        raw = json.dumps(settings, indent=2, sort_keys=True).encode("utf-8")
+        atomic_write_bytes(self.settings_path, raw)
 
     def find_vault_for_path(self, path: Path) -> str | None:
         """Find a matching vault_id in index.json for a target or container path."""

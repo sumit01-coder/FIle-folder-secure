@@ -41,6 +41,7 @@ from .exceptions import (
     TamperError,
     ValidationError,
 )
+from .fs_guard import protect_locked_path, unprotect_locked_path
 from .shortcuts import write_locked_folder_artifacts
 
 
@@ -216,6 +217,8 @@ class VaultEngine:
         out_path: str | os.PathLike[str] | None = None,
         keep_plaintext: bool = False,
         create_folder_artifacts: bool = True,
+        enable_delete_guard: bool | None = None,
+        enable_shadow_backup: bool | None = None,
         now: float | None = None,
     ) -> dict[str, Any]:
         """Lock a single file or entire folder into a verified VLSVLT01 container."""
@@ -278,6 +281,32 @@ class VaultEngine:
                     state_root=self.store.root,
                 )
 
+            settings = self.store.load_settings()
+            use_backup = (
+                bool(settings.get("enable_shadow_backup", True))
+                if enable_shadow_backup is None
+                else bool(enable_shadow_backup)
+            )
+            use_guard = (
+                bool(settings.get("enable_delete_guard", True))
+                if enable_delete_guard is None
+                else bool(enable_delete_guard)
+            )
+
+            backup_path_str = ""
+            backup_sha = ""
+            if use_backup:
+                b_path, backup_sha = self.store.save_shadow_backup(vid, container_path)
+                backup_path_str = str(b_path)
+
+            guard_applied = False
+            if use_guard:
+                folder_for_guard = (
+                    target if (target.is_dir() and container_path.parent == target) else None
+                )
+                guard_res = protect_locked_path(container_path, folder_path=folder_for_guard)
+                guard_applied = bool(guard_res.get("applied", False))
+
             container_size = container_path.stat().st_size if container_path.is_file() else 0
             self.store.upsert_index_entry(
                 vid,
@@ -289,6 +318,9 @@ class VaultEngine:
                 entry_count=int(header["entry_count"]),
                 size_bytes=container_size,
                 last_verified_utc=utc_now_iso(),
+                delete_guard=guard_applied,
+                backup_path=backup_path_str,
+                backup_sha256=backup_sha,
             )
             self.store.append_activity(
                 "Lock",
@@ -302,6 +334,8 @@ class VaultEngine:
                 "entry_count": header["entry_count"],
                 "chunk_count": header["chunk_count"],
                 "manifest_sha256": header["manifest_sha256"],
+                "delete_guard": guard_applied,
+                "backup_path": backup_path_str,
             }
         finally:
             zero_bytearray(pass_buf)
@@ -446,13 +480,28 @@ class VaultEngine:
             else:
                 resolved_dest = c_path.with_suffix("")
 
+            folder_for_guard = (
+                resolved_dest
+                if (target_mode == "folder" and c_path.parent == resolved_dest)
+                else None
+            )
+
             _, restored_target = unseal_container_to_dest(
                 container_path=c_path,
                 dest_dir=resolved_dest,
                 dek=dek,
                 keep_vault=keep_vault,
+                pre_promote_hook=lambda: unprotect_locked_path(
+                    c_path, folder_path=folder_for_guard
+                ),
             )
             self._record_success(state)
+
+            settings = self.store.load_settings()
+            keep_backup = keep_vault or bool(settings.get("keep_backup_after_unlock", False))
+            if not keep_backup and c_path != self.store.get_backup_path(str(header["vault_id"])):
+                self.store.remove_shadow_backup(str(header["vault_id"]))
+
             restored_size = (
                 restored_target.stat().st_size if restored_target.is_file() else 0
             )
@@ -466,6 +515,13 @@ class VaultEngine:
                 entry_count=int(header["entry_count"]),
                 size_bytes=restored_size,
                 last_verified_utc=utc_now_iso(),
+                delete_guard=False,
+                backup_path=(
+                    str(self.store.get_backup_path(str(header["vault_id"])))
+                    if (keep_backup and self.store.get_backup_path(str(header["vault_id"])).is_file())
+                    else ""
+                ),
+                backup_sha256=None if keep_backup else "",
             )
             self.store.append_activity(
                 "Unlock",
@@ -611,6 +667,67 @@ class VaultEngine:
             "dpapi_state_present": self.store.has_secret_state(vid),
         }
 
+    def restore_from_backup(
+        self,
+        vault_id: str,
+        *,
+        passphrase: str,
+        otp_code: str,
+        dest_dir: str | os.PathLike[str] | None = None,
+        keep_backup: bool | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Restore a deleted locked file or folder from %LOCALAPPDATA% shadow backup."""
+        backup_path = self.store.get_backup_path(vault_id)
+        if not backup_path.is_file():
+            raise ValidationError(
+                f"No encrypted shadow backup found for vault '{vault_id}' at {backup_path}."
+            )
+
+        index_entry = self.store.load_index().get(vault_id, {})
+        header, _, _ = read_container_header(backup_path)
+        target_mode = header.get("target_mode", "folder")
+
+        if dest_dir is not None:
+            resolved_dest = Path(dest_dir).resolve()
+        elif index_entry.get("target_path"):
+            orig_target = Path(index_entry["target_path"])
+            resolved_dest = orig_target.parent if target_mode == "file" else orig_target
+        else:
+            resolved_dest = backup_path.parent / f"restored_{vault_id}"
+
+        settings = self.store.load_settings()
+        should_keep = (
+            bool(settings.get("keep_backup_after_unlock", False))
+            if keep_backup is None
+            else bool(keep_backup)
+        )
+
+        res = self.unlock(
+            backup_path,
+            passphrase=passphrase,
+            otp_code=otp_code,
+            dest_dir=resolved_dest,
+            keep_vault=True,
+            now=now,
+        )
+        if not should_keep:
+            self.store.remove_shadow_backup(vault_id)
+        self.store.upsert_index_entry(
+            vault_id,
+            label=index_entry.get("label", vault_id),
+            container_path="",
+            backup_path=str(backup_path) if should_keep else "",
+            backup_sha256=None if should_keep else "",
+        )
+        self.store.append_activity(
+            "Restore Backup",
+            index_entry.get("label", vault_id),
+            f"Restored deleted vault to {res['restored_path']}",
+        )
+        res["restored_from_backup"] = True
+        return res
+
     def list_vaults(self) -> list[dict[str, Any]]:
         """List all known paired vaults from the non-secret index."""
         index = self.store.load_index()
@@ -618,5 +735,11 @@ class VaultEngine:
         for vid, entry in sorted(index.items()):
             item = dict(entry)
             item["dpapi_state_present"] = self.store.has_secret_state(vid)
+            c_path = item.get("container_path", "")
+            b_path = item.get("backup_path", "") or str(self.store.get_backup_path(vid))
+            item["container_exists"] = bool(c_path and Path(c_path).is_file())
+            item["backup_exists"] = bool(b_path and Path(b_path).is_file())
+            if item["backup_exists"] and not item.get("backup_path"):
+                item["backup_path"] = b_path
             results.append(item)
         return results

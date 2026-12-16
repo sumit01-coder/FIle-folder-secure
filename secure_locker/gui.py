@@ -913,9 +913,14 @@ class SecureLockerWindow(QMainWindow):
         btn_rec_browse = QPushButton("Browse")
         btn_rec_browse.setObjectName("SecondaryBtn")
         btn_rec_browse.clicked.connect(self._browse_recovery_vault)
+        btn_rec_backup = QPushButton("Use Shadow Backup")
+        btn_rec_backup.setObjectName("SmallPillBtn")
+        btn_rec_backup.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_rec_backup.clicked.connect(self._use_shadow_backup_for_recovery)
         r1.addWidget(l1)
         r1.addWidget(self.rec_container_edit, 1)
         r1.addWidget(btn_rec_browse)
+        r1.addWidget(btn_rec_backup)
         lay.addLayout(r1)
 
         r2 = QHBoxLayout()
@@ -1162,9 +1167,34 @@ class SecureLockerWindow(QMainWindow):
         state_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         lay.addWidget(state_lbl)
 
-        self.chk_readme = QCheckBox("Write LOCKED_README.txt and 1-click folder shortcut when locking directories")
+        settings = self.engine.store.load_settings()
+
+        self.chk_readme = QCheckBox(
+            "Write LOCKED_README.txt and 1-click folder shortcut when locking directories"
+        )
         self.chk_readme.setChecked(True)
         lay.addWidget(self.chk_readme)
+
+        self.chk_delete_guard = QCheckBox(
+            "Enable Windows NTFS Delete-Guard (block folder & .vlslock deletion until unlocked)"
+        )
+        self.chk_delete_guard.setChecked(bool(settings.get("enable_delete_guard", True)))
+        self.chk_delete_guard.toggled.connect(self._save_protection_settings)
+        lay.addWidget(self.chk_delete_guard)
+
+        self.chk_shadow_backup = QCheckBox(
+            "Save encrypted shadow backup in %LOCALAPPDATA%\\SecureLocker\\backups"
+        )
+        self.chk_shadow_backup.setChecked(bool(settings.get("enable_shadow_backup", True)))
+        self.chk_shadow_backup.toggled.connect(self._save_protection_settings)
+        lay.addWidget(self.chk_shadow_backup)
+
+        self.chk_keep_backup = QCheckBox(
+            "Keep encrypted shadow backup even after clean unlock"
+        )
+        self.chk_keep_backup.setChecked(bool(settings.get("keep_backup_after_unlock", False)))
+        self.chk_keep_backup.toggled.connect(self._save_protection_settings)
+        lay.addWidget(self.chk_keep_backup)
 
         row = QHBoxLayout()
         b1 = QPushButton("Pin Desktop Shortcut")
@@ -1723,11 +1753,20 @@ class SecureLockerWindow(QMainWindow):
             b_lay.setContentsMargins(9, 3, 10, 3)
             b_lay.setSpacing(5)
             b_icon = QLabel()
+            container_ok = bool(item.get("container_exists"))
+            backup_ok = bool(item.get("backup_exists"))
             if not dpapi_ok:
                 badge.setStyleSheet(
                     f"background-color: {p.amber_pill_bg}; border-radius: 10px;"
                 )
                 b_txt = QLabel("Recover")
+                b_txt.setStyleSheet(f"color: {p.amber_pill_fg}; font-size: 11px; font-weight: 600;")
+                b_icon.setPixmap(render_svg_pixmap("shield", 12, p.amber_pill_fg))
+            elif status == "locked" and not container_ok and backup_ok:
+                badge.setStyleSheet(
+                    f"background-color: {p.amber_pill_bg}; border-radius: 10px;"
+                )
+                b_txt = QLabel("Backup Ready")
                 b_txt.setStyleSheet(f"color: {p.amber_pill_fg}; font-size: 11px; font-weight: 600;")
                 b_icon.setPixmap(render_svg_pixmap("shield", 12, p.amber_pill_fg))
             elif status == "locked":
@@ -1772,11 +1811,20 @@ class SecureLockerWindow(QMainWindow):
         candidate = entry.get("container_path") or entry.get("target_path") or ""
         if candidate and Path(candidate).exists():
             self.set_target_path(candidate)
+        elif entry.get("backup_exists") and entry.get("backup_path"):
+            self.set_target_path(entry["backup_path"])
+            self._set_footer(
+                f"Original path missing — loaded shadow backup for {entry.get('label', vid)}.",
+                tone="busy",
+            )
 
     def _show_row_menu(self, entry: dict[str, Any], anchor: QPushButton) -> None:
         vid = entry["vault_id"]
         menu = QMenu(self)
         act_load = menu.addAction("Load into action panel")
+        act_restore = None
+        if entry.get("backup_exists") and entry.get("backup_path"):
+            act_restore = menu.addAction("Restore from Shadow Backup")
         fav_label = "Remove from Favorites" if entry.get("favorite") else "Add to Favorites"
         act_fav = menu.addAction(fav_label)
         act_open = menu.addAction("Show in Explorer")
@@ -1787,11 +1835,25 @@ class SecureLockerWindow(QMainWindow):
             cand = entry.get("container_path") or entry.get("target_path") or ""
             if cand and Path(cand).exists():
                 self.set_target_path(cand)
+            elif entry.get("backup_exists") and entry.get("backup_path"):
+                self.set_target_path(entry["backup_path"])
+        elif act_restore is not None and chosen == act_restore:
+            self._select_vault_in_combo(vid)
+            self.set_target_path(entry["backup_path"])
+            self.pass_box.edit.setFocus()
+            self._set_footer(
+                "Shadow backup loaded — enter passphrase + 6-digit 2FA and click Unlock Vault."
+            )
         elif chosen == act_fav:
             self.engine.store.set_favorite(vid, not bool(entry.get("favorite")))
             self._refresh_vaults(select_vault_id=vid)
         elif chosen == act_open:
-            cand = entry.get("container_path") or entry.get("target_path") or ""
+            cand = (
+                entry.get("container_path")
+                or entry.get("target_path")
+                or entry.get("backup_path")
+                or ""
+            )
             if cand and Path(cand).exists() and os.name == "nt":
                 subprocess.Popen(["explorer", "/select,", str(Path(cand).resolve())])
 
@@ -2050,12 +2112,41 @@ class SecureLockerWindow(QMainWindow):
     def _selected_vault_id(self) -> str | None:
         return self._vault_map.get(self.vault_combo.currentText())
 
+    def _save_protection_settings(self) -> None:
+        self.engine.store.save_settings(
+            {
+                "enable_delete_guard": self.chk_delete_guard.isChecked(),
+                "enable_shadow_backup": self.chk_shadow_backup.isChecked(),
+                "keep_backup_after_unlock": self.chk_keep_backup.isChecked(),
+            }
+        )
+        self._set_footer("Saved protection & backup settings.")
+
+    def _use_shadow_backup_for_recovery(self) -> None:
+        vid = self._selected_vault_id()
+        if vid:
+            bp = self.engine.store.get_backup_path(vid)
+            if bp.is_file():
+                self.rec_container_edit.setText(str(bp))
+                self._set_footer(f"Loaded shadow backup {bp.name} for recovery.")
+                return
+        backups = sorted(self.engine.store.backups_dir.glob(f"*{CONTAINER_EXT}"))
+        if backups:
+            self.rec_container_edit.setText(str(backups[0]))
+            self._set_footer(f"Loaded shadow backup {backups[0].name} for recovery.")
+        else:
+            QMessageBox.information(
+                self, APP_NAME, "No shadow backups found in %LOCALAPPDATA%\\SecureLocker\\backups."
+            )
+
     def _on_lock(self) -> None:
         target = self._target_path
         pw = self.pass_box.edit.text()
         vid = self._selected_vault_id()
         keep = self.chk_keep_source.isChecked()
         readme = self.chk_readme.isChecked()
+        use_guard = self.chk_delete_guard.isChecked()
+        use_backup = self.chk_shadow_backup.isChecked()
 
         def _do():
             return self.engine.lock(
@@ -2064,6 +2155,8 @@ class SecureLockerWindow(QMainWindow):
                 vault_id=vid,
                 keep_plaintext=keep,
                 create_folder_artifacts=readme,
+                enable_delete_guard=use_guard,
+                enable_shadow_backup=use_backup,
             )
 
         def _done(res: dict[str, Any]) -> None:
@@ -2071,12 +2164,17 @@ class SecureLockerWindow(QMainWindow):
             self.set_target_path(res["container_path"])
             self._refresh_vaults(select_vault_id=res["vault_id"])
             self._refresh_activity()
-            self._set_footer(f"Locked {res['entry_count']} entries • All local files remain encrypted.")
+            guard_note = "Delete-Guard ON" if res.get("delete_guard") else "Delete-Guard OFF"
+            backup_note = "Shadow Backup Saved" if res.get("backup_path") else "No Backup"
+            self._set_footer(
+                f"Locked {res['entry_count']} entries • {guard_note} • {backup_note}."
+            )
             QMessageBox.information(
                 self,
                 APP_NAME,
                 f"Sealed and verified!\n\nContainer: {res['container_path']}\n"
-                f"Entries: {res['entry_count']}\nSHA-256: {res['manifest_sha256'][:16]}...",
+                f"Entries: {res['entry_count']}\nSHA-256: {res['manifest_sha256'][:16]}...\n"
+                f"Protection: {guard_note} | {backup_note}",
             )
 
         self._run_bg(_do, _done, "Deriving keys, compressing, encrypting, and self-verifying...")
@@ -2087,7 +2185,19 @@ class SecureLockerWindow(QMainWindow):
         otp = self.otp_edit.text().strip()
         keep = self.chk_keep_source.isChecked()
 
+        c_path = Path(container).resolve()
+        is_shadow_backup = c_path.parent.resolve() == self.engine.store.backups_dir.resolve()
+        vid = self._selected_vault_id()
+
         def _do():
+            if is_shadow_backup:
+                target_vid = vid or c_path.stem
+                return self.engine.restore_from_backup(
+                    target_vid,
+                    passphrase=pw,
+                    otp_code=otp,
+                    keep_backup=True if keep else None,
+                )
             return self.engine.unlock(
                 container, passphrase=pw, otp_code=otp, keep_vault=keep
             )

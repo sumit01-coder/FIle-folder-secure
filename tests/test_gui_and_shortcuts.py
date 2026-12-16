@@ -53,6 +53,7 @@ class GuiAndShortcutsTests(unittest.TestCase):
         self.assertTrue((app_dir / "locker_cli.py").is_file())
         self.assertTrue((app_dir / "secure_locker" / "vault.py").is_file())
         self.assertTrue((app_dir / "secure_locker" / "icons.py").is_file())
+        self.assertTrue((app_dir / "secure_locker" / "fs_guard.py").is_file())
 
         lnk_path = self.root / "TestShortcut.lnk"
         created = create_windows_shortcut(
@@ -134,6 +135,10 @@ class GuiAndShortcutsTests(unittest.TestCase):
             win._navigate("recovery")
             self.assertFalse(win.btn_rec_begin.isEnabled())
             win._navigate("settings")
+            self.assertTrue(win.chk_delete_guard.isChecked())
+            self.assertTrue(win.chk_shadow_backup.isChecked())
+            win.chk_keep_backup.setChecked(True)
+            self.assertTrue(win.engine.store.load_settings()["keep_backup_after_unlock"])
             win._navigate("workspace")
 
             win.clear_target()

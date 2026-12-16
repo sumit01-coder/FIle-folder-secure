@@ -72,6 +72,16 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Do not write LOCKED_README.txt or Open SecureLocker.lnk inside locked folders.",
     )
+    p_lock.add_argument(
+        "--no-delete-guard",
+        action="store_true",
+        help="Disable NTFS Deny-Delete ACL protection on locked container/folder.",
+    )
+    p_lock.add_argument(
+        "--no-backup",
+        action="store_true",
+        help="Disable out-of-folder encrypted shadow backup in %%LOCALAPPDATA%%.",
+    )
     p_lock.add_argument("--passphrase-stdin", action="store_true", help="Read passphrase from stdin.")
 
     p_unlock = sub.add_parser("unlock", help="Verify 2FA + passphrase and restore locked files.")
@@ -97,6 +107,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_recover.add_argument("--recovery-key", default=None, help="Emergency Recovery Key (SLK-REC-...).")
     p_recover.add_argument("--label", default=None, help="Optional vault label.")
     p_recover.add_argument(
+        "--passphrase-stdin", action="store_true", help="Read passphrase from stdin."
+    )
+
+    p_restore = sub.add_parser(
+        "restore-backup",
+        help="Restore a deleted locked file or folder from %%LOCALAPPDATA%% shadow backup.",
+    )
+    p_restore.add_argument("vault_id", help="Vault ID of the deleted locked folder/file.")
+    p_restore.add_argument("--dest", default=None, help="Destination directory for restored files.")
+    p_restore.add_argument(
+        "--keep-backup", action="store_true", help="Keep encrypted shadow backup after restore."
+    )
+    p_restore.add_argument("--otp", default=None, help="6-digit TOTP code.")
+    p_restore.add_argument(
         "--passphrase-stdin", action="store_true", help="Read passphrase from stdin."
     )
 
@@ -146,6 +170,8 @@ def main(argv: list[str] | None = None) -> int:
                 out_path=args.out,
                 keep_plaintext=args.keep_plaintext,
                 create_folder_artifacts=not args.no_readme,
+                enable_delete_guard=not args.no_delete_guard,
+                enable_shadow_backup=not args.no_backup,
             )
             print(json.dumps(res, indent=2))
             return 0
@@ -186,6 +212,19 @@ def main(argv: list[str] | None = None) -> int:
             otp = _read_otp()
             res = engine.complete_recovery(pending, otp)
             print("\n[OK] DPAPI state and 2FA restored:")
+            print(json.dumps(res, indent=2))
+            return 0
+
+        if args.command == "restore-backup":
+            pw = _read_passphrase(confirm=False, from_stdin=args.passphrase_stdin)
+            otp = _read_otp(args.otp)
+            res = engine.restore_from_backup(
+                args.vault_id,
+                passphrase=pw,
+                otp_code=otp,
+                dest_dir=args.dest,
+                keep_backup=True if args.keep_backup else None,
+            )
             print(json.dumps(res, indent=2))
             return 0
 
