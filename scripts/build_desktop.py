@@ -238,6 +238,84 @@ def write_checksums_and_manifest(
     return sums_path, manifest_path
 
 
+_PYINSTALLER_EXCLUDES = (
+    "PySide6.QtQml",
+    "PySide6.QtQuick",
+    "PySide6.QtQuickWidgets",
+    "PySide6.QtPdf",
+    "PySide6.QtPdfWidgets",
+    "PySide6.QtOpenGL",
+    "PySide6.QtOpenGLWidgets",
+    "PySide6.QtWebEngineCore",
+    "PySide6.QtWebEngineWidgets",
+    "PySide6.QtMultimedia",
+    "PySide6.QtMultimediaWidgets",
+    "PySide6.Qt3DCore",
+    "tkinter",
+    "_tkinter",
+)
+
+_UNUSED_QT_DLL_GLOBS = (
+    "opengl32sw.dll",
+    "Qt6Quick*.dll",
+    "Qt6Qml*.dll",
+    "Qt6Pdf*.dll",
+    "Qt6OpenGL*.dll",
+    "Qt6VirtualKeyboard*.dll",
+)
+
+_UNUSED_QT_PLUGINS = (
+    "plugins/platforms/qdirect2d.dll",
+    "plugins/imageformats/qpdf.dll",
+    "plugins/platforminputcontexts/qtvirtualkeyboardplugin.dll",
+)
+
+
+def _prune_unused_qt_artifacts(bundle_dir: Path) -> int:
+    """Remove unused QML/Quick/PDF/software-GL artifacts while verifying core Widgets DLLs remain."""
+    pyside_dir = bundle_dir / "_internal" / "PySide6"
+    if not pyside_dir.is_dir():
+        return 0
+
+    reclaimed = 0
+    for pattern in _UNUSED_QT_DLL_GLOBS:
+        for dll in pyside_dir.glob(pattern):
+            if dll.is_file():
+                reclaimed += dll.stat().st_size
+                dll.unlink()
+
+    for rel in _UNUSED_QT_PLUGINS:
+        p = pyside_dir / rel
+        if p.is_file():
+            reclaimed += p.stat().st_size
+            p.unlink()
+
+    qml_dir = pyside_dir / "qml"
+    if qml_dir.is_dir():
+        reclaimed += sum(f.stat().st_size for f in qml_dir.rglob("*") if f.is_file())
+        shutil.rmtree(qml_dir)
+
+    tr_dir = pyside_dir / "translations"
+    if tr_dir.is_dir():
+        for qm in tr_dir.glob("*.qm"):
+            if not qm.name.endswith(("_en.qm", "_en_US.qm")):
+                reclaimed += qm.stat().st_size
+                qm.unlink()
+
+    for required in (
+        "Qt6Core.dll",
+        "Qt6Gui.dll",
+        "Qt6Widgets.dll",
+        "Qt6Svg.dll",
+        "Qt6Network.dll",
+        "plugins/platforms/qwindows.dll",
+    ):
+        if not (pyside_dir / required).is_file():
+            raise RuntimeError(f"Required runtime binary missing after trim: {pyside_dir / required}")
+
+    return reclaimed
+
+
 def build_desktop(
     *,
     out_dir: Path,
@@ -290,8 +368,11 @@ def build_desktop(
         "PySide6.QtSvg",
         "--hidden-import",
         "PySide6.QtNetwork",
-        str(ROOT_DIR / "locker_gui.pyw"),
     ]
+    for mod in _PYINSTALLER_EXCLUDES:
+        pyinstaller_cmd.extend(["--exclude-module", mod])
+    pyinstaller_cmd.append(str(ROOT_DIR / "locker_gui.pyw"))
+
     res = subprocess.run(pyinstaller_cmd, cwd=str(ROOT_DIR), check=False)
     if res.returncode != 0:
         raise RuntimeError(f"PyInstaller failed with exit code {res.returncode}")
@@ -303,6 +384,7 @@ def build_desktop(
 
     # Copy multi-res DIB .ico next to SecureLocker.exe as well as inside _internal/
     shutil.copy2(ico_path, bundle_dir / "securelocker.ico")
+    reclaimed_bytes = _prune_unused_qt_artifacts(bundle_dir)
     signed_exe = maybe_sign_pe_file(exe_path, scratch_dir=work_dir)
 
     # Create portable ZIP archive
@@ -354,6 +436,7 @@ def build_desktop(
         "setup_exe": str(setup_exe_path) if setup_exe_path else "",
         "signed_exe": str(signed_exe),
         "signed_setup": str(signed_setup),
+        "trimmed_mb": f"{reclaimed_bytes / (1024 * 1024):.2f}",
         "checksums": str(sums_path),
         "manifest": str(man_path),
     }

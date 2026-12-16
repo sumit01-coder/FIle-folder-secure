@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import re
 import ssl
 import subprocess
 import sys
+import time
 from typing import Any, Callable
 import urllib.error
 from urllib.parse import urlparse
@@ -90,8 +92,24 @@ def _validate_update_url(url: str) -> str:
     )
 
 
-def _http_get_json(url: str, timeout: int, current_version: str) -> dict[str, Any]:
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Ensure every HTTP redirect target satisfies HTTPS / loopback policy."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _validate_update_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _build_secure_opener() -> urllib.request.OpenerDirector:
     ctx = ssl.create_default_context()
+    return urllib.request.build_opener(
+        urllib.request.HTTPSHandler(context=ctx),
+        _SafeRedirectHandler(),
+    )
+
+
+def _http_get_json(url: str, timeout: int, current_version: str) -> dict[str, Any]:
+    opener = _build_secure_opener()
     req = urllib.request.Request(
         url,
         headers={
@@ -99,7 +117,7 @@ def _http_get_json(url: str, timeout: int, current_version: str) -> dict[str, An
             "User-Agent": f"SecureLocker/{current_version}",
         },
     )
-    with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+    with opener.open(req, timeout=timeout) as resp:
         raw = resp.read(2 * 1024 * 1024)
     try:
         data = json.loads(raw.decode("utf-8"))
@@ -130,9 +148,10 @@ def _fetch_github_api_manifest(current_version: str, timeout: int) -> dict[str, 
 
     sha_map: dict[str, str] = {}
     if sums_url:
-        ctx = ssl.create_default_context()
+        _validate_update_url(sums_url)
+        opener = _build_secure_opener()
         req = urllib.request.Request(sums_url, headers={"User-Agent": f"SecureLocker/{current_version}"})
-        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             for line in resp.read(256 * 1024).decode("utf-8", errors="ignore").splitlines():
                 parts = line.strip().split()
                 if len(parts) >= 2 and len(parts[0]) == 64:
@@ -210,15 +229,38 @@ def check_for_updates(
     }
 
 
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            blk = fh.read(1024 * 1024)
+            if not blk:
+                break
+            h.update(blk)
+    return h.hexdigest().lower()
+
+
+def _parse_total_from_headers(headers: Any, existing_bytes: int, status: int) -> int:
+    if status == 206:
+        cr = str(headers.get("Content-Range") or "")
+        m = re.search(r"/(\d+)\s*$", cr)
+        if m:
+            return int(m.group(1))
+        cl = int(headers.get("Content-Length") or 0)
+        return existing_bytes + cl if cl > 0 else 0
+    return int(headers.get("Content-Length") or 0)
+
+
 def download_and_verify_update(
     download_url: str,
     expected_sha256: str,
     dest_dir: Path,
     *,
     timeout: int = 120,
+    max_retries: int = 5,
     progress_cb: Callable[[int, int], None] | None = None,
 ) -> Path:
-    """Download update binary over TLS and enforce exact SHA-256 integrity before keeping."""
+    """Download update binary over HTTPS with Range auto-resume and exact SHA-256 verification."""
     url = _validate_update_url(download_url)
     sha_expect = (expected_sha256 or "").strip().lower()
     if len(sha_expect) != 64:
@@ -226,33 +268,74 @@ def download_and_verify_update(
 
     dest_dir.mkdir(parents=True, exist_ok=True)
     fname = Path(urlparse(url).path).name or "SecureLockerUpdate.exe"
-    safe_name = "".join(c for c in fname if c.isalnum() or c in ("-", "_", ".")) or "SecureLockerUpdate.exe"
+    safe_name = (
+        "".join(c for c in fname if c.isalnum() or c in ("-", "_", "."))
+        or "SecureLockerUpdate.exe"
+    )
     target_path = dest_dir / safe_name
     tmp_path = dest_dir / f".{safe_name}.{os.getpid()}.tmp"
-
-    ctx = ssl.create_default_context()
-    req = urllib.request.Request(url, headers={"User-Agent": f"SecureLocker/{APP_VERSION}"})
-    hasher = hashlib.sha256()
-    downloaded = 0
+    opener = _build_secure_opener()
+    retries = max(1, int(max_retries))
+    last_emit = 0.0
 
     try:
-        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp, open(
-            tmp_path, "wb"
-        ) as out_f:
-            total = int(resp.headers.get("Content-Length") or 0)
-            while True:
-                chunk = resp.read(65536)
-                if not chunk:
-                    break
-                hasher.update(chunk)
-                out_f.write(chunk)
-                downloaded += len(chunk)
-                if progress_cb is not None:
-                    progress_cb(downloaded, total)
-            out_f.flush()
-            os.fsync(out_f.fileno())
+        for attempt in range(1, retries + 1):
+            resume_from = tmp_path.stat().st_size if tmp_path.is_file() else 0
+            headers = {"User-Agent": f"SecureLocker/{APP_VERSION}"}
+            if resume_from > 0:
+                headers["Range"] = f"bytes={resume_from}-"
+            req = urllib.request.Request(url, headers=headers)
 
-        actual_sha = hasher.hexdigest().lower()
+            try:
+                with opener.open(req, timeout=timeout) as resp:
+                    status = int(getattr(resp, "status", None) or resp.getcode() or 200)
+                    is_partial = status == 206 and resume_from > 0
+                    mode = "ab" if is_partial else "wb"
+                    downloaded = resume_from if is_partial else 0
+                    total = _parse_total_from_headers(resp.headers, downloaded, status)
+
+                    with open(tmp_path, mode) as out_f:
+                        while True:
+                            chunk = resp.read(262144)
+                            if not chunk:
+                                break
+                            out_f.write(chunk)
+                            downloaded += len(chunk)
+                            if progress_cb is not None:
+                                now_m = time.monotonic()
+                                if (now_m - last_emit) >= 0.12 or (
+                                    total > 0 and downloaded >= total
+                                ):
+                                    last_emit = now_m
+                                    progress_cb(downloaded, total)
+                        out_f.flush()
+                        os.fsync(out_f.fileno())
+                    if total > 0 and downloaded < total:
+                        raise http.client.IncompleteRead(b"", total - downloaded)
+                if progress_cb is not None and total > 0:
+                    progress_cb(downloaded, total)
+                break
+            except urllib.error.HTTPError as exc:
+                if exc.code == 416 and resume_from > 0:
+                    cr = str(exc.headers.get("Content-Range") or "") if exc.headers else ""
+                    m = re.search(r"/(\d+)\s*$", cr)
+                    if m and int(m.group(1)) == resume_from:
+                        break
+                    tmp_path.unlink(missing_ok=True)
+                    if attempt < retries:
+                        continue
+                raise
+            except (
+                TimeoutError,
+                OSError,
+                urllib.error.URLError,
+                http.client.IncompleteRead,
+            ):
+                if attempt >= retries:
+                    raise
+                time.sleep(min(2.0 * attempt, 5.0))
+
+        actual_sha = _sha256_file(tmp_path)
         if actual_sha != sha_expect:
             raise TamperError(
                 f"Downloaded update SHA-256 mismatch! Expected {sha_expect[:16]}..., got {actual_sha[:16]}..."

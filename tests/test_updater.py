@@ -143,6 +143,75 @@ class UpdaterTests(unittest.TestCase):
         for flag in INNO_SILENT_UPGRADE_ARGS:
             self.assertIn(flag, res["command"])
 
+    def test_range_resume_on_partial_drop_and_redirect_downgrade_blocked(self) -> None:
+        full_payload = (b"SECURELOCKER-CHUNK-A-" * 500) + (b"SECURELOCKER-CHUNK-B-" * 500)
+        good_sha = hashlib.sha256(full_payload).hexdigest()
+        split_at = len(full_payload) // 2
+        attempts = {"count": 0}
+
+        class _RangeResumeHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                if self.path == "/redir-bad":
+                    self.send_response(302)
+                    self.send_header("Location", "http://example.com/evil.exe")
+                    self.end_headers()
+                    return
+                attempts["count"] += 1
+                rng = self.headers.get("Range")
+                if attempts["count"] == 1 and not rng:
+                    # Simulate mid-stream connection drop before EOF
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(full_payload)))
+                    self.end_headers()
+                    self.wfile.write(full_payload[:split_at])
+                    self.wfile.flush()
+                    self.connection.close()
+                    return
+                if rng and rng.startswith("bytes="):
+                    start = int(rng.split("=", 1)[1].split("-", 1)[0])
+                    part = full_payload[start:]
+                    self.send_response(206)
+                    self.send_header("Content-Range", f"bytes {start}-{len(full_payload)-1}/{len(full_payload)}")
+                    self.send_header("Content-Length", str(len(part)))
+                    self.end_headers()
+                    self.wfile.write(part)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(full_payload)))
+                self.end_headers()
+                self.wfile.write(full_payload)
+
+            def log_message(self, format, *args) -> None:  # noqa: A002
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RangeResumeHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            updates_dir = self.root / "resumed"
+            events: list[tuple[int, int]] = []
+            saved = download_and_verify_update(
+                f"http://127.0.0.1:{port}/setup.exe",
+                good_sha,
+                updates_dir,
+                progress_cb=lambda d, tot: events.append((d, tot)),
+            )
+            self.assertGreaterEqual(attempts["count"], 2)
+            self.assertEqual(saved.read_bytes(), full_payload)
+            self.assertEqual(events[-1], (len(full_payload), len(full_payload)))
+
+            # HTTPS -> plaintext remote http:// redirect must be rejected
+            with self.assertRaises(ValidationError):
+                download_and_verify_update(
+                    f"http://127.0.0.1:{port}/redir-bad",
+                    good_sha,
+                    self.root / "redir_blocked",
+                )
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
