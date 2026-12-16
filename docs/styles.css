@@ -482,6 +482,176 @@ a {
   font-size: 1rem;
 }
 
+/* Why Needed, What We Provide & Workspace Help */
+.workspace-value-section {
+  background: #FFFFFF;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.why-provide-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
+  gap: 22px;
+  margin-bottom: 22px;
+}
+
+.value-panel {
+  background: var(--surface-canvas);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 24px;
+}
+
+.value-panel h3 {
+  margin: 0 0 14px;
+  font-size: 1.08rem;
+  font-weight: 700;
+}
+
+.value-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 14px;
+}
+
+.value-list li strong {
+  display: block;
+  font-size: 0.96rem;
+  margin-bottom: 2px;
+}
+
+.value-list li span {
+  display: block;
+  font-size: 0.9rem;
+  color: var(--ink-secondary);
+}
+
+.provide-pills-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.provide-item {
+  background: var(--surface-card);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 14px;
+}
+
+.provide-item strong {
+  display: block;
+  font-size: 0.92rem;
+  color: var(--cobalt);
+  margin-bottom: 4px;
+}
+
+.provide-item span {
+  display: block;
+  font-size: 0.85rem;
+  color: var(--ink-secondary);
+}
+
+.workspace-fit-card {
+  background: #F8FAFD;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 24px;
+}
+
+.workspace-fit-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding-bottom: 18px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.workspace-fit-head h3 {
+  margin: 0 0 4px;
+  font-size: 1.08rem;
+  font-weight: 700;
+}
+
+.workspace-fit-head p {
+  margin: 0;
+  font-size: 0.9rem;
+  color: var(--ink-secondary);
+}
+
+.ws-role-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ws-role-tab {
+  appearance: none;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-card);
+  color: var(--ink-secondary);
+  font-family: var(--font-sans);
+  font-size: 0.84rem;
+  font-weight: 600;
+  padding: 7px 13px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+
+.ws-role-tab.active {
+  background: var(--cobalt);
+  border-color: var(--cobalt);
+  color: #FFFFFF;
+}
+
+.ws-role-tab:not(.active):hover {
+  border-color: var(--cobalt);
+  color: var(--cobalt);
+}
+
+.ws-role-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1.25fr) minmax(0, 0.95fr);
+  gap: 26px;
+  padding-top: 20px;
+  align-items: center;
+}
+
+.ws-col-label {
+  display: inline-block;
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--emerald);
+  margin-bottom: 4px;
+}
+
+.ws-role-col h4 {
+  margin: 0 0 8px;
+  font-size: 1.06rem;
+  font-weight: 700;
+  line-height: 1.35;
+}
+
+.ws-role-col p {
+  margin: 0;
+  font-size: 0.92rem;
+  color: var(--ink-secondary);
+}
+
+.ws-role-checks {
+  margin: 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 10px;
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
 /* Dark Architecture Band */
 .architecture-section {
   background: var(--obsidian);
@@ -968,6 +1138,8 @@ a {
 
 @media (max-width: 960px) {
   .hero-grid,
+  .why-provide-grid,
+  .ws-role-body,
   .guide-grid,
   .release-grid {
     grid-template-columns: 1fr;
@@ -996,6 +1168,7 @@ a {
   }
 
   .trust-strip,
+  .provide-pills-grid,
   .defense-grid,
   .artifact-meta,
   .wire-bar {

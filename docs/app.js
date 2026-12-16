@@ -64,7 +64,64 @@
     });
   });
 
-  // 2. VLSVLT01 interactive wire-format inspector
+  // 2. Workspace role switcher ("How it helps your daily workspace")
+  const WS_ROLES = {
+    dev: {
+      label: "What stays safe",
+      title: "Source repositories, <code>.env</code> secrets, API keys &amp; local <code>.git</code> history",
+      desc: "Seal active client repos when stepping away from a shared workstation or laptop without stripping read-only Git pack files or hidden config files. Use <code>.lockerignore</code> to keep heavy <code>build/</code> or <code>node_modules/</code> caches out of the vault.",
+      checks: [
+        "100% tag &amp; SHA-256 self-verification before clearing source code",
+        "<code>dont_write_bytecode</code> &amp; AppData runtime avoid workspace clutter",
+        "Remove unlocked folders from the Vaults list anytime without deleting files",
+      ],
+    },
+    client: {
+      label: "What stays safe",
+      title: "Contracts, raw video assets, design deliverables &amp; invoices",
+      desc: "Each project folder or standalone file (PDF, MP4, DOCX, ZIP) keeps its own clean name inside All Vaults and Right Inspector—never collapsing separate deliverables into one generic archive.",
+      checks: [
+        "Lock individual files (<code>contract.pdf.vlslock</code>) or entire deliverable folders",
+        "NTFS Delete-Guard prevents accidental deletion during tight client deadlines",
+        "15-day encrypted snapshots + deleted-file tracker restore removed assets selectively",
+      ],
+    },
+    personal: {
+      label: "What stays safe",
+      title: "Tax filings, identity scans, medical PDFs &amp; private media on shared PCs",
+      desc: "Locking SecureLocker with a 4/6-digit DPAPI Application PIN stops anyone using your Windows session from opening vaults, inspecting backup filenames, or uninstalling protection.",
+      checks: [
+        "Requires both 12+ char passphrase and live 30s Google Authenticator code",
+        "Anti-replay TOTP + 5-attempt lockout stop shoulder-surfed or guessed codes",
+        "Offline <code>SLK-REC-...</code> Recovery Key restores access if you replace your phone or PC",
+      ],
+    },
+  };
+
+  const wsRolePanel = document.getElementById("ws-role-panel");
+  document.querySelectorAll(".ws-role-tab").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".ws-role-tab").forEach((b) => {
+        b.classList.remove("active");
+        b.setAttribute("aria-selected", "false");
+      });
+      btn.classList.add("active");
+      btn.setAttribute("aria-selected", "true");
+      const info = WS_ROLES[btn.getAttribute("data-role") || "dev"];
+      if (info && wsRolePanel) {
+        const listHtml = info.checks.map((item) => `<li>${item}</li>`).join("");
+        wsRolePanel.innerHTML =
+          `<div class="ws-role-col">` +
+          `<span class="ws-col-label">${info.label}</span>` +
+          `<h4>${info.title}</h4>` +
+          `<p>${info.desc}</p>` +
+          `</div>` +
+          `<ul class="ws-role-checks">${listHtml}</ul>`;
+      }
+    });
+  });
+
+  // 3. VLSVLT01 interactive wire-format inspector
   const SEG_INFO = {
     magic: {
       title: 'Magic Header — <code>b"VLSVLT01"</code> (Bytes 0..7)',

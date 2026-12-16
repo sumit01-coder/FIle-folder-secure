@@ -37,7 +37,7 @@
       </a>
 
       <nav class="site-nav" aria-label="Primary navigation">
-        <a href="#preview">Workspace</a>
+        <a href="#why-securelocker">Why SecureLocker</a>
         <a href="#architecture">Architecture</a>
         <a href="#security">Security</a>
         <a href="#usage">Guide</a>
@@ -128,6 +128,91 @@
                 <span>Full View</span>
               </button>
             </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section workspace-value-section" id="why-securelocker">
+      <div class="container">
+        <div class="section-head">
+          <h2>Why you need SecureLocker &amp; how it helps your workspace</h2>
+          <p>
+            Ordinary folder locks hide extensions or leave filenames readable inside ZIP headers. SecureLocker
+            separates keys from storage, blocks accidental deletion, and adapts to how you actually organize files.
+          </p>
+        </div>
+
+        <div class="why-provide-grid">
+          <div class="value-panel">
+            <h3>Why teams and individuals need it</h3>
+            <ul class="value-list">
+              <li>
+                <strong>No exposed filenames or metadata</strong>
+                <span>Standard encrypted <code>.zip</code> files leak every document name and folder structure. SecureLocker encrypts the entire directory tree inside <code>VLSVLT01</code> chunks.</span>
+              </li>
+              <li>
+                <strong>Folder theft alone isn’t enough</strong>
+                <span>Even if someone copies your synced folder or USB drive, decryption still requires the Windows <code>DPAPI</code> pepper sealed outside the folder plus a live 6-digit 2FA code.</span>
+              </li>
+              <li>
+                <strong>Protection from accidental deletion &amp; PC resets</strong>
+                <span><code>icacls</code> Delete-Guard ACLs stop stray deletes, 15-day encrypted backups recover removed files individually, and your <code>SLK-REC-...</code> key restores access after a Windows wipe.</span>
+              </li>
+            </ul>
+          </div>
+
+          <div class="value-panel">
+            <h3>What SecureLocker provides out of the box</h3>
+            <div class="provide-pills-grid">
+              <div class="provide-item">
+                <strong>Files &amp; Full Folders</strong>
+                <span>Lock one PDF, video, or dataset (<code>file.vlslock</code>) or seal entire multi-level folders under their real names.</span>
+              </div>
+              <div class="provide-item">
+                <strong>Application PIN Gate</strong>
+                <span>4-digit or 6-digit DPAPI-sealed PIN blocks app opening, early backup purges, and Windows uninstalls.</span>
+              </div>
+              <div class="provide-item">
+                <strong>15-Day Deleted Recovery</strong>
+                <span>Tracks exact paths removed between locks so you can restore selected files 100% or mirror backups to USB.</span>
+              </div>
+              <div class="provide-item">
+                <strong>Zero-Wizard In-Place Updates</strong>
+                <span>Verified HTTPS + SHA-256 upgrades with automatic <code>Range</code> resume preserve every vault, 2FA key, and PIN.</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="workspace-fit-card">
+          <div class="workspace-fit-head">
+            <div>
+              <h3>How it helps your daily workspace</h3>
+              <p>Select a workspace role to see which files stay protected and how SecureLocker streamlines your workflow.</p>
+            </div>
+            <div class="ws-role-tabs" role="tablist" aria-label="Workspace use cases">
+              <button type="button" class="ws-role-tab active" role="tab" aria-selected="true" data-role="dev">Developers &amp; Repos</button>
+              <button type="button" class="ws-role-tab" role="tab" aria-selected="false" data-role="client">Client &amp; Creative Work</button>
+              <button type="button" class="ws-role-tab" role="tab" aria-selected="false" data-role="personal">Private &amp; Shared PCs</button>
+            </div>
+          </div>
+
+          <div class="ws-role-body" id="ws-role-panel" aria-live="polite">
+            <div class="ws-role-col">
+              <span class="ws-col-label">What stays safe</span>
+              <h4>Source repositories, <code>.env</code> secrets, API keys &amp; local <code>.git</code> history</h4>
+              <p>
+                Seal active client repos when stepping away from a shared workstation or laptop without stripping
+                read-only Git pack files or hidden config files. Use <code>.lockerignore</code> to keep heavy
+                <code>build/</code> or <code>node_modules/</code> caches out of the vault.
+              </p>
+            </div>
+            <ul class="ws-role-checks">
+              <li>100% tag &amp; SHA-256 self-verification before clearing source code</li>
+              <li><code>dont_write_bytecode</code> &amp; AppData runtime avoid workspace clutter</li>
+              <li>Remove unlocked folders from the Vaults list anytime without deleting files</li>
+            </ul>
           </div>
         </div>
       </div>
