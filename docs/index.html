@@ -1,0 +1,406 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SecureLocker — Zero-Plaintext Windows File &amp; Folder Vault</title>
+  <meta name="description" content="SecureLocker seals sensitive Windows files and folders inside AES-256-GCM containers protected by Scrypt, HKDF-SHA256, Windows DPAPI, Google Authenticator 2FA, NTFS Delete-Guard, and 15-day encrypted backups." />
+  <meta name="theme-color" content="#1668E3" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%231668E3'/%3E%3Cstop offset='100%25' stop-color='%230D47A1'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cpath d='M32 5 54 14v17c0 14.5-9.5 24.4-22 28-12.5-3.6-22-13.5-22-28V14Z' fill='url(%23g)'/%3E%3Crect x='22' y='28' width='20' height='15' rx='3.5' fill='%23ffffff'/%3E%3Cpath d='M26 28v-4a6 6 0 1 1 12 0v4' fill='none' stroke='%23ffffff' stroke-width='3.5' stroke-linecap='round'/%3E%3Ccircle cx='32' cy='35.5' r='2.3' fill='%231668E3'/%3E%3C/svg%3E" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top" aria-label="SecureLocker home">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 64 64" width="28" height="28">
+            <defs>
+              <linearGradient id="navShieldGrad" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0%" stop-color="#1668E3" />
+                <stop offset="100%" stop-color="#0D47A1" />
+              </linearGradient>
+            </defs>
+            <path d="M32 5 54 14v17c0 14.5-9.5 24.4-22 28-12.5-3.6-22-13.5-22-28V14Z" fill="url(#navShieldGrad)" />
+            <rect x="22" y="28" width="20" height="15" rx="3.5" fill="#ffffff" />
+            <path d="M26 28v-4a6 6 0 1 1 12 0v4" fill="none" stroke="#ffffff" stroke-width="3.5" stroke-linecap="round" />
+            <circle cx="32" cy="35.5" r="2.3" fill="#1668E3" />
+          </svg>
+        </span>
+        <span class="brand-name">SecureLocker</span>
+        <span class="version-pill" id="nav-version-badge">v1.0.6</span>
+      </a>
+
+      <nav class="site-nav" aria-label="Primary navigation">
+        <a href="#preview">Workspace</a>
+        <a href="#architecture">Architecture</a>
+        <a href="#security">Security</a>
+        <a href="#usage">Guide</a>
+        <a href="#releases">Releases</a>
+        <a class="nav-repo" href="https://github.com/sumit01-coder/FIle-folder-secure" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main-content">
+    <section class="hero" id="top">
+      <div class="container hero-grid">
+        <div class="hero-copy">
+          <div class="status-line">
+            <span class="dot-live" aria-hidden="true"></span>
+            <span id="live-release-status">Windows Desktop &amp; CLI • MIT Licensed • Zero Plaintext Leaks</span>
+          </div>
+
+          <h1>Zero-plaintext vault encryption for Windows files and folders.</h1>
+
+          <p class="hero-lead">
+            SecureLocker seals individual documents or entire repositories—including dotfiles and
+            <code>.git</code> history—inside authenticated <code>.vlslock</code> containers protected by two
+            independent secrets: your passphrase and a hardware-bound Windows DPAPI pepper stored
+            outside the folder, paired with anti-replay Google Authenticator 2FA.
+          </p>
+
+          <div class="cta-row">
+            <a class="btn btn-primary" id="btn-download-installer" href="https://github.com/sumit01-coder/FIle-folder-secure/releases/download/v1.0.6/SecureLockerSetup-v1.0.6.exe" rel="noopener noreferrer">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                <polyline points="7 10 12 15 17 10" />
+                <line x1="12" y1="15" x2="12" y2="3" />
+              </svg>
+              <span>Download Installer (Win64)</span>
+            </a>
+            <a class="btn btn-secondary" id="btn-download-zip" href="https://github.com/sumit01-coder/FIle-folder-secure/releases/download/v1.0.6/SecureLocker-Portable-v1.0.6-win64.zip" rel="noopener noreferrer">
+              Portable ZIP
+            </a>
+            <a class="btn btn-ghost" href="https://github.com/sumit01-coder/FIle-folder-secure/releases/tag/v1.0.6" id="link-release-tag" target="_blank" rel="noopener noreferrer">
+              Release Notes &amp; SHA-256
+            </a>
+          </div>
+
+          <div class="trust-strip" role="list" aria-label="Cryptographic and OS guarantees">
+            <div class="trust-item" role="listitem">
+              <span class="trust-label">AEAD Cipher</span>
+              <span class="trust-val">AES-256-GCM (4 MiB chunks)</span>
+            </div>
+            <div class="trust-item" role="listitem">
+              <span class="trust-label">Key Derivation</span>
+              <span class="trust-val">Scrypt N=2¹⁷ + HKDF-SHA256</span>
+            </div>
+            <div class="trust-item" role="listitem">
+              <span class="trust-label">Access Guard</span>
+              <span class="trust-val">DPAPI + RFC 6238 TOTP + App PIN</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="hero-stage" id="preview">
+          <div class="stage-frame">
+            <div class="stage-toolbar">
+              <div class="window-dots" aria-hidden="true">
+                <span></span><span></span><span></span>
+              </div>
+              <div class="view-tabs" role="tablist" aria-label="Desktop workspace screenshots">
+                <button type="button" class="view-tab active" role="tab" aria-selected="true" data-img="assets/gui-workspace-light.png" data-caption="Light Mode Vault Workspace — named vaults, live 30s TOTP countdown ring, and single-click lock/unlock/verify.">Light Mode</button>
+                <button type="button" class="view-tab" role="tab" aria-selected="false" data-img="assets/gui-workspace-dark.png" data-caption="Obsidian Dark Mode — full UI parity with custom vector icons, status pills, and theme toggle (Ctrl+T).">Dark Mode</button>
+                <button type="button" class="view-tab" role="tab" aria-selected="false" data-img="assets/gui-pair-2fa.png" data-caption="Inline 2FA Pairing Wizard — generates 160-bit Base32 TOTP seed, QR code, and offline SLK-REC recovery key.">Pair 2FA</button>
+                <button type="button" class="view-tab" role="tab" aria-selected="false" data-img="assets/gui-quick-start.png" data-caption="Interactive Quick Start Guide — step-by-step onboarding built directly inside the desktop app.">Quick Start</button>
+              </div>
+            </div>
+
+            <div class="stage-viewport">
+              <img id="stage-image" src="assets/gui-workspace-light.png" alt="SecureLocker Light Mode Vault Workspace" width="1180" height="760" />
+            </div>
+
+            <div class="stage-caption" id="stage-caption">
+              Light Mode Vault Workspace — named vaults, live 30s TOTP countdown ring, and single-click lock/unlock/verify.
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section architecture-section" id="architecture">
+      <div class="container">
+        <div class="section-head">
+          <h2>Dual-secret key schedule &amp; zero-metadata container</h2>
+          <p>
+            Even if someone copies your entire project folder—including <code>vault.vlslock</code>—no
+            file paths, commit logs, or decryption pepper live inside that directory.
+          </p>
+        </div>
+
+        <div class="arch-layout">
+          <div class="arch-diagram-card">
+            <h3>Key Derivation Flow</h3>
+            <div class="flow-steps">
+              <div class="flow-node">
+                <span class="flow-step-tag">Input 1</span>
+                <strong>Master Passphrase (12+ chars)</strong>
+                <p>Stretched via memory-hard <code>Scrypt (N=131072, r=8, p=1)</code> into a 32-byte key.</p>
+              </div>
+              <div class="flow-connector" aria-hidden="true">+</div>
+              <div class="flow-node">
+                <span class="flow-step-tag">Input 2</span>
+                <strong>DPAPI <code>vault_pepper</code> (32B)</strong>
+                <p>Sealed by Windows <code>CryptProtectData</code> outside the folder in <code>%LOCALAPPDATA%\SecureLocker</code>.</p>
+              </div>
+              <div class="flow-connector" aria-hidden="true">=</div>
+              <div class="flow-node flow-node-accent">
+                <span class="flow-step-tag">DEK</span>
+                <strong><code>HKDF-SHA256</code> Domain Key</strong>
+                <p>Bound to <code>SECURE-LOCKER-v1|vault_id</code> and verified across 100% of chunks before plaintext deletion.</p>
+              </div>
+            </div>
+          </div>
+
+          <div class="wire-card">
+            <div class="wire-head">
+              <h3>Interactive <code>VLSVLT01</code> Wire Format</h3>
+              <span>Select a segment to inspect cryptographic binding</span>
+            </div>
+
+            <div class="wire-bar" role="tablist" aria-label="Container format segments">
+              <button type="button" class="wire-seg active" data-seg="magic">Magic<br><small>8 B</small></button>
+              <button type="button" class="wire-seg" data-seg="hdrlen">HdrLen<br><small>4 B</small></button>
+              <button type="button" class="wire-seg" data-seg="header">JSON Header<br><small>&le; 1 MiB</small></button>
+              <button type="button" class="wire-seg" data-seg="nonce">Nonce i<br><small>12 B</small></button>
+              <button type="button" class="wire-seg" data-seg="ct">AES-256-GCM Chunk i<br><small>up to 4 MiB + 16 B tag</small></button>
+            </div>
+
+            <div class="wire-detail" id="wire-detail-box" aria-live="polite">
+              <h4>Magic Header — <code>b"VLSVLT01"</code> (Bytes 0..7)</h4>
+              <p>Identifies container version before parsing header length. Any mismatch fails closed immediately with <code>TamperError</code>.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="security">
+      <div class="container">
+        <div class="section-head">
+          <h2>Defense-in-depth protections built for real threats</h2>
+          <p>
+            Designed so accidental deletions, brute-force attempts, corrupted writes, and path-traversal archives fail closed.
+          </p>
+        </div>
+
+        <div class="defense-grid">
+          <article class="defense-card">
+            <h3>Strict Anti-Replay 2FA &amp; Lockout</h3>
+            <p>
+              RFC 6238 TOTP (160-bit Base32, 30s period, ±1 step skew) enforces monotonic tracking
+              (<code>matched_step &gt; last_matched_step</code>) inside DPAPI state. Five failed attempts trigger an
+              exponential cooldown starting at 60 seconds.
+            </p>
+          </article>
+
+          <article class="defense-card">
+            <h3>NTFS Delete-Guard ACLs</h3>
+            <p>
+              Applies Windows <code>icacls</code> <code>Deny (DE,DC)</code> and read-only protection to locked containers,
+              folders, and 15-day backup snapshots so accidental or unauthorized shell deletion returns <em>Access Denied</em>.
+            </p>
+          </article>
+
+          <article class="defense-card">
+            <h3>15-Day Encrypted Backup &amp; Deleted Diff</h3>
+            <p>
+              Retains verified encrypted snapshots in <code>%LOCALAPPDATA%\SecureLocker\backups</code> plus an optional
+              secondary mirror drive. Tracks exact deleted paths per named vault for 100% selective restoration.
+            </p>
+          </article>
+
+          <article class="defense-card">
+            <h3>4/6-Digit DPAPI Application Lock</h3>
+            <p>
+              PBKDF2-HMAC-SHA256 (<code>310,000</code> iterations) wrapped in Windows DPAPI locks application launch,
+              early snapshot purges, and Windows Inno Setup uninstallation (<code>InitializeUninstall</code>).
+            </p>
+          </article>
+
+          <article class="defense-card">
+            <h3>100% Self-Verify &amp; Atomic Writes</h3>
+            <p>
+              Streams via ephemeral AES-GCM temporary chunks, replaces targets atomically with <code>flush + fsync + os.replace</code>,
+              and decrypt-verifies every chunk tag, EOF byte, and manifest SHA-256 before removing plaintext.
+            </p>
+          </article>
+
+          <article class="defense-card">
+            <h3>Tar-Slip &amp; Zip-Slip Immunity</h3>
+            <p>
+              Validates every archive entry against <code>..</code> traversal, drive/UNC paths, Windows reserved names
+              (<code>CON</code>, <code>NUL</code>, <code>COM1..LPT9</code>), symlinks, hardlinks, and device nodes prior to extraction.
+            </p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section guide-section" id="usage">
+      <div class="container">
+        <div class="guide-grid">
+          <div>
+            <div class="section-head">
+              <h2>From pairing to recovery in five clear steps</h2>
+              <p>Use the standalone Windows desktop app or the zero-plaintext CLI wrapper.</p>
+            </div>
+
+            <ol class="steps-list">
+              <li>
+                <strong>Pair Google Authenticator</strong>
+                <span>Create a vault identity with a 12+ char passphrase, scan the QR code, and store your offline <code>SLK-REC-...</code> key.</span>
+              </li>
+              <li>
+                <strong>Target a file or folder</strong>
+                <span>Drop a sensitive PDF, video, or repository folder onto the workspace—named per target so items stay organized.</span>
+              </li>
+              <li>
+                <strong>Lock with atomic verification</strong>
+                <span>Encrypts everything (including hidden files) into <code>.vlslock</code> and self-verifies before clearing source files.</span>
+              </li>
+              <li>
+                <strong>Unlock or audit integrity</strong>
+                <span>Run <em>Verify</em> to validate every GCM tag without extracting, or <em>Unlock</em> with passphrase + live 6-digit code.</span>
+              </li>
+              <li>
+                <strong>Recover even after OS reset</strong>
+                <span>Use <code>SLK-REC-...</code> recovery mode to unwrap <code>vault_pepper</code> and re-pair 2FA on a fresh Windows profile.</span>
+              </li>
+            </ol>
+          </div>
+
+          <div class="terminal-card">
+            <div class="terminal-tabs" role="tablist" aria-label="Usage mode">
+              <button type="button" class="term-tab active" data-tab="cli">CLI Reference</button>
+              <button type="button" class="term-tab" data-tab="source">Run from Source</button>
+              <button type="button" class="term-tab" data-tab="upgrade">In-Place Updates</button>
+            </div>
+
+            <div class="terminal-body">
+              <pre id="code-cli"><code># 1. Pair 2FA authenticator
+python -B locker.py init --target "D:\MyFolder" --label "MyFolder"
+
+# 2. Lock a folder or single file
+python -B locker.py lock "D:\MyFolder"
+python -B locker.py lock "D:\Contracts\secret.pdf"
+
+# 3. Verify integrity without extracting
+python -B locker.py verify "D:\MyFolder\vault.vlslock"
+
+# 4. Unlock container atomically
+python -B locker.py unlock "D:\MyFolder\vault.vlslock"
+
+# 5. Inspect 15-day deleted-file backups &amp; restore
+python -B locker.py deleted
+python -B locker.py restore-backup --record &lt;record_id&gt;</code></pre>
+
+              <pre id="code-source" hidden><code>git clone https://github.com/sumit01-coder/FIle-folder-secure.git
+cd FIle-folder-secure
+python -m pip install -r requirements.txt
+
+# Launch Desktop GUI
+pythonw locker_gui.pyw
+
+# Run all security, crypto, retention &amp; GUI tests
+python -B -m unittest discover -s tests -p "test_*.py" -v</code></pre>
+
+              <pre id="code-upgrade" hidden><code># Silent In-Place Upgrade Flags (applied automatically by SecureLocker):
+SecureLockerSetup-v1.0.6.exe /SP- /SILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS
+
+# All DPAPI secrets, TOTP state, App PIN, settings, and 15-day backups remain intact under:
+%LOCALAPPDATA%\SecureLocker\</code></pre>
+            </div>
+
+            <div class="terminal-footer">
+              <span id="term-hint">All secrets are prompted interactively via stdin/Qt — never passed as CLI flags.</span>
+              <button type="button" class="btn-copy" id="btn-copy-code">Copy snippet</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="releases">
+      <div class="container">
+        <div class="section-head release-head">
+          <div>
+            <h2>Latest Releases &amp; Verified Artifacts</h2>
+            <p>Built automatically via GitHub Actions on tagged releases with published SHA-256 checksums.</p>
+          </div>
+          <a class="btn btn-secondary" href="https://github.com/sumit01-coder/FIle-folder-secure/releases" target="_blank" rel="noopener noreferrer">All Releases on GitHub</a>
+        </div>
+
+        <div class="release-grid">
+          <div class="release-card highlight-release">
+            <div class="rel-top">
+              <span class="rel-tag" id="rel-latest-tag">v1.0.6</span>
+              <span class="rel-date" id="rel-latest-date">Latest Windows Release</span>
+            </div>
+            <h3>What’s New in <span id="rel-ver-inline">v1.0.6</span></h3>
+            <ul class="changelog-list" id="live-highlights-list">
+              <li><span class="badge new">NEW</span> Silent in-place Inno Setup upgrades preserving all vaults, 2FA keys, App PIN, settings, and 15-day backups.</li>
+              <li><span class="badge new">NEW</span> Categorized “What’s New” highlights card inside the Updater and post-upgrade announcement toast.</li>
+              <li><span class="badge improved">IMPROVED</span> Widened Right Inspector (352 px) with clean Vault dropdown labels and dedicated Type • Status pill.</li>
+            </ul>
+
+            <div class="artifact-meta" id="live-artifact-meta">
+              <div class="meta-box">
+                <span class="meta-k">Windows Installer</span>
+                <span class="meta-v" id="installer-size">SecureLockerSetup-v1.0.6.exe (36.6 MB)</span>
+              </div>
+              <div class="meta-box">
+                <span class="meta-k">Portable Win64 ZIP</span>
+                <span class="meta-v" id="zip-size">SecureLocker-Portable-v1.0.6-win64.zip (52.4 MB)</span>
+              </div>
+              <div class="meta-box full">
+                <span class="meta-k">Verified Installer SHA-256</span>
+                <code class="meta-sha" id="manifest-sha">4ad74ae300f1b18faab10d47c8a2aa40607ea54b28a1762a7f6c36af155bbc41</code>
+              </div>
+            </div>
+          </div>
+
+          <div class="release-card">
+            <h3>Release History</h3>
+            <div class="history-stack">
+              <div class="history-item">
+                <div class="history-ver">v1.0.5</div>
+                <p>Named per-target vault records (<code>record_id</code>) and automatic Deleted-vs-Recovered catalog cleanup.</p>
+              </div>
+              <div class="history-item">
+                <div class="history-ver">v1.0.4</div>
+                <p>Live Windows/IST timeline clock, DPAPI-sealed 4/6-digit App Lock PIN, and uninstaller PIN enforcement.</p>
+              </div>
+              <div class="history-item">
+                <div class="history-ver">v1.0.3</div>
+                <p>32-bit DIB multi-resolution icons, Taskbar <code>AppUserModelID</code>, and PE <code>VERSIONINFO</code> metadata.</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div>
+        <strong>SecureLocker</strong> · Open-source Windows cryptographic vault by Sumit Patel · MIT License
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/sumit01-coder/FIle-folder-secure" target="_blank" rel="noopener noreferrer">Source Code</a>
+        <a href="https://github.com/sumit01-coder/FIle-folder-secure/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer">Changelog</a>
+        <a href="https://github.com/sumit01-coder/FIle-folder-secure/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">MIT License</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>
