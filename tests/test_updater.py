@@ -16,10 +16,13 @@ sys.dont_write_bytecode = True
 
 from secure_locker.exceptions import TamperError, ValidationError
 from secure_locker.updater import (
+    INNO_SILENT_UPGRADE_ARGS,
     apply_verified_update,
     check_for_updates,
     download_and_verify_update,
+    extract_changelog_for_version,
     is_newer_version,
+    launch_verified_installer,
     stage_portable_zip_update,
 )
 
@@ -112,6 +115,33 @@ class UpdaterTests(unittest.TestCase):
             zf.writestr("../escape.txt", b"evil")
         with self.assertRaises(TamperError):
             stage_portable_zip_update(evil_zip, self.root / "evil_stage")
+
+    def test_changelog_highlights_and_silent_upgrade_mode(self) -> None:
+        from scripts.build_desktop import write_checksums_and_manifest
+
+        repo_root = Path(__file__).resolve().parent.parent
+        summary, highlights = extract_changelog_for_version(repo_root / "CHANGELOG.md", "1.0.6")
+        self.assertTrue(len(highlights) >= 2)
+        self.assertIn("New:", summary)
+
+        out_dir = self.root / "manifest_out"
+        fake_setup = out_dir / "SecureLockerSetup-v1.0.6.exe"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        fake_setup.write_bytes(b"MZ-SETUP-UPGRADE")
+        _sums, man_path = write_checksums_and_manifest(
+            dist_dir=out_dir,
+            version="1.0.6",
+            primary_artifact=fake_setup,
+            all_artifacts=[fake_setup],
+        )
+        manifest = json.loads(man_path.read_text(encoding="utf-8"))
+        self.assertIsInstance(manifest.get("highlights"), list)
+        self.assertGreaterEqual(len(manifest["highlights"]), 2)
+
+        res = launch_verified_installer(fake_setup, in_place_upgrade=True, launch_helper=False)
+        self.assertEqual(res["mode"], "installer_silent_upgrade")
+        for flag in INNO_SILENT_UPGRADE_ARGS:
+            self.assertIn(flag, res["command"])
 
 
 if __name__ == "__main__":

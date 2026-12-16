@@ -17,6 +17,7 @@ from PySide6.QtWidgets import QApplication, QDialog, QPushButton
 
 from secure_locker.app_lock import AppLockManager
 from secure_locker.cli import main as cli_main
+from secure_locker.constants import APP_VERSION
 from secure_locker.dpapi import VaultStateStore
 from secure_locker.exceptions import AuthenticationError, LockoutError, ValidationError
 from secure_locker.gui import SecureLockerWindow, main as gui_main
@@ -202,8 +203,38 @@ class TimelineAppLockAndUpdaterUxTests(unittest.TestCase):
 
             QTimer.singleShot(80, _inspect_update_dlg)
             win._open_updates_dialog()
-            self.assertTrue(observed_buttons.get("Install Update & Restart App", False))
+            self.assertTrue(
+                observed_buttons.get("Apply Update & Relaunch (In-Place)", False)
+            )
             self.assertTrue(observed_buttons.get("Open Folder", False))
+        finally:
+            win._exit_application()
+
+    def test_post_update_whats_new_announcement_and_clean_vault_pill(self) -> None:
+        qt_app = QApplication.instance() or QApplication([])
+        qt_app.setQuitOnLastWindowClosed(False)
+
+        store = VaultStateStore(self.state_dir)
+        cfg = store.load_settings()
+        cfg["last_seen_app_version"] = "1.0.5"
+        store.save_settings(cfg)
+
+        win = SecureLockerWindow(state_root=self.state_dir, theme_name="light")
+        try:
+            win._maybe_announce_just_updated()
+            self.assertEqual(
+                win.engine.store.load_settings()["last_seen_app_version"], APP_VERSION
+            )
+            self.assertTrue(
+                any("Updated to SecureLocker" in n["title"] for n in win._notifications)
+            )
+            # Second call is a no-op (one-time post-update summary only)
+            count_before = len(win._notifications)
+            win._maybe_announce_just_updated()
+            self.assertEqual(len(win._notifications), count_before)
+
+            # Target pill shows clean status without cramming into vault_combo text
+            self.assertEqual(win.action_target_pill.text(), "Idle")
         finally:
             win._exit_application()
 

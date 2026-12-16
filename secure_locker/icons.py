@@ -265,10 +265,12 @@ def resolve_asset_path(filename: str, app_dir: Path | None = None) -> Path | Non
         candidates.extend(
             [
                 exe_dir / filename,
+                exe_dir / "_internal" / filename,
                 exe_dir / "_internal" / "secure_locker" / "assets" / filename,
             ]
         )
     candidates.append(Path(__file__).resolve().parent / "assets" / filename)
+    candidates.append(Path(__file__).resolve().parent.parent / filename)
     for candidate in candidates:
         if candidate.is_file():
             return candidate

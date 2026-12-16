@@ -832,6 +832,7 @@ class VaultStateStore:
             "auto_check_updates": False,
             "update_manifest_url": DEFAULT_UPDATE_MANIFEST_URL,
             "last_update_check_epoch": 0.0,
+            "last_seen_app_version": "",
             "timeline_tz": "system",
             "theme": "light",
         }

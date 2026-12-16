@@ -21,6 +21,44 @@ from .dpapi import utc_now_iso
 from .exceptions import TamperError, ValidationError
 
 
+def extract_changelog_for_version(
+    changelog_path: Path, version: str
+) -> tuple[str, list[dict[str, str]]]:
+    """Extract release summary and categorized highlights from CHANGELOG.md for version."""
+    if not changelog_path.is_file():
+        return "", []
+    clean_ver = (version or "").strip().lstrip("vV")
+    lines = changelog_path.read_text(encoding="utf-8").splitlines()
+    in_section = False
+    bullets: list[str] = []
+    for raw in lines:
+        stripped = raw.strip()
+        if stripped.startswith("## "):
+            header_ver = stripped[3:].strip().lstrip("vV").split()[0]
+            if header_ver == clean_ver:
+                in_section = True
+                continue
+            if in_section:
+                break
+        elif in_section and stripped.startswith("- "):
+            bullets.append(stripped[2:].strip())
+
+    highlights: list[dict[str, str]] = []
+    summary_parts: list[str] = []
+    for item in bullets:
+        m = re.match(r"^\*\*(New|Improved|Fixed|Security):\*\*\s*(.+)$", item, re.IGNORECASE)
+        if m:
+            cat = m.group(1).capitalize()
+            txt = m.group(2).strip()
+        else:
+            cat = "Update"
+            txt = item
+        highlights.append({"category": cat, "text": txt})
+        summary_parts.append(f"• {cat}: {txt}")
+
+    return "\n".join(summary_parts), highlights
+
+
 def parse_semver(version_str: str) -> tuple[int, ...]:
     """Parse SemVer string like 'v1.2.3' into an integer tuple for safe comparison."""
     cleaned = (version_str or "").strip().lstrip("vV")
@@ -142,6 +180,18 @@ def check_for_updates(
     ):
         raise ValidationError("Update manifest contains malformed 'sha256' digest.")
 
+    raw_hl = data.get("highlights")
+    highlights: list[dict[str, str]] = []
+    if isinstance(raw_hl, list):
+        for entry in raw_hl:
+            if isinstance(entry, dict) and entry.get("text"):
+                highlights.append(
+                    {
+                        "category": str(entry.get("category", "Update")),
+                        "text": str(entry.get("text", "")),
+                    }
+                )
+
     return {
         "checked_utc": utc_now_iso(),
         "current_version": current_version,
@@ -149,6 +199,7 @@ def check_for_updates(
         "update_available": is_newer_version(latest, current_version),
         "published_utc": str(data.get("published_utc", "")),
         "release_notes": str(data.get("release_notes", "")),
+        "highlights": highlights,
         "download_url": dl_url,
         "sha256": expected_sha,
         "size_bytes": int(data.get("size_bytes", 0) or 0),
@@ -217,20 +268,103 @@ def download_and_verify_update(
         raise
 
 
-def launch_verified_installer(installer_path: Path) -> None:
-    """Launch a SHA-256-verified Windows update installer asynchronously."""
+INNO_SILENT_UPGRADE_ARGS = (
+    "/SP-",
+    "/SILENT",
+    "/SUPPRESSMSGBOXES",
+    "/NORESTART",
+    "/CLOSEAPPLICATIONS",
+    "/RESTARTAPPLICATIONS",
+)
+_INNO_UNINSTALL_REG_KEY = (
+    r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{8D6B4F3E-4A9D-4F29-B57A-91E5A27B0F10}_is1"
+)
+
+
+def detect_existing_installation() -> Path | None:
+    """Return existing SecureLocker installation directory from HKCU or frozen executable."""
+    if os.name == "nt":
+        try:
+            import winreg
+
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _INNO_UNINSTALL_REG_KEY) as k:
+                loc, _ = winreg.QueryValueEx(k, "InstallLocation")
+                if loc:
+                    p = Path(str(loc).strip().strip('"'))
+                    if p.is_dir():
+                        return p
+        except OSError:
+            pass
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        if (exe_dir / "SecureLocker.exe").is_file():
+            return exe_dir
+    return None
+
+
+def launch_verified_installer(
+    installer_path: Path,
+    *,
+    in_place_upgrade: bool | None = None,
+    launch_helper: bool = True,
+) -> dict[str, Any]:
+    """Launch a SHA-256-verified installer, defaulting to silent in-place upgrade if installed."""
     p = Path(installer_path).resolve()
     if not p.is_file():
         raise ValidationError(f"Installer file not found: {p}")
     if p.suffix.lower() not in (".exe", ".msi"):
         raise ValidationError(f"Unsupported installer extension: {p.suffix}")
 
+    existing_dir = detect_existing_installation()
+    do_silent = bool(existing_dir is not None) if in_place_upgrade is None else bool(in_place_upgrade)
+
     if p.suffix.lower() == ".msi":
-        cmd = ["msiexec", "/i", str(p)]
+        cmd = ["msiexec", "/i", str(p)] + (["/passive", "/norestart"] if do_silent else [])
+        relaunch_exe = None
+    elif do_silent:
+        cmd = [str(p), *INNO_SILENT_UPGRADE_ARGS]
+        cand_dir = existing_dir or (
+            Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "SecureLocker"
+        )
+        relaunch_exe = cand_dir / "SecureLocker.exe"
     else:
         cmd = [str(p)]
-    flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-    subprocess.Popen(cmd, creationflags=flags)
+        relaunch_exe = None
+
+    if launch_helper:
+        flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        if do_silent and os.name == "nt" and p.suffix.lower() == ".exe" and relaunch_exe is not None:
+            helper_ps1 = p.parent / "apply_installer_upgrade.ps1"
+            helper_ps1.write_text(
+                "$pidToWait = $env:SLK_WAIT_PID\n"
+                "if ($pidToWait) { try { Wait-Process -Id ([int]$pidToWait) -Timeout 15 -ErrorAction SilentlyContinue } catch {} }\n"
+                "$proc = Start-Process -FilePath $env:SLK_SETUP -ArgumentList $env:SLK_UPGRADE_ARGS -Wait -PassThru\n"
+                "if ($proc.ExitCode -eq 0 -and $env:SLK_RELAUNCH -and (Test-Path $env:SLK_RELAUNCH)) {\n"
+                "  $running = Get-Process -Name 'SecureLocker' -ErrorAction SilentlyContinue\n"
+                "  if (-not $running) { Start-Process -FilePath $env:SLK_RELAUNCH }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            env["SLK_WAIT_PID"] = str(os.getpid())
+            env["SLK_SETUP"] = str(p)
+            env["SLK_UPGRADE_ARGS"] = " ".join(INNO_SILENT_UPGRADE_ARGS)
+            env["SLK_RELAUNCH"] = str(relaunch_exe)
+            no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0) | flags
+            subprocess.Popen(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(helper_ps1)],
+                env=env,
+                creationflags=no_win,
+            )
+        else:
+            subprocess.Popen(cmd, creationflags=flags)
+    return {
+        "mode": "installer_silent_upgrade" if do_silent else "installer",
+        "command": cmd,
+        "path": str(p),
+        "install_dir": str(existing_dir) if existing_dir else "",
+        "should_exit": True,
+    }
 
 
 def stage_portable_zip_update(zip_path: Path, staging_dir: Path) -> Path:
@@ -256,15 +390,19 @@ def stage_portable_zip_update(zip_path: Path, staging_dir: Path) -> Path:
 
 
 def apply_verified_update(
-    pkg_path: Path, *, target_dir: Path | None = None, launch_helper: bool = True
+    pkg_path: Path,
+    *,
+    target_dir: Path | None = None,
+    launch_helper: bool = True,
+    in_place_upgrade: bool | None = None,
 ) -> dict[str, Any]:
-    """Apply a SHA-256-verified update (.exe/.msi installer or portable .zip self-update)."""
+    """Apply a SHA-256-verified update (.exe/.msi in-place upgrade or portable .zip self-update)."""
     p = Path(pkg_path).resolve()
     ext = p.suffix.lower()
     if ext in (".exe", ".msi"):
-        if launch_helper:
-            launch_verified_installer(p)
-        return {"mode": "installer", "path": str(p), "should_exit": True}
+        return launch_verified_installer(
+            p, in_place_upgrade=in_place_upgrade, launch_helper=launch_helper
+        )
 
     if ext == ".zip":
         staging = p.parent / f"staged_{p.stem}"

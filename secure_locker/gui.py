@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime
 import hashlib
+import html
 import os
 from pathlib import Path
 import platform
@@ -85,7 +86,7 @@ from .desktop_shell import (
 )
 from .diagnostics import apply_diagnostic_fix, export_diagnostic_report, run_diagnostics
 from .dpapi import VaultStateStore
-from .icons import render_app_icon, render_svg_icon, render_svg_pixmap
+from .icons import render_app_icon, render_svg_icon, render_svg_pixmap, resolve_asset_path
 from .qr_pure import generate_qr_matrix
 from .shortcuts import (
     install_start_menu_shortcut,
@@ -103,6 +104,8 @@ from .updater import (
     apply_verified_update,
     check_for_updates,
     download_and_verify_update,
+    extract_changelog_for_version,
+    is_newer_version,
 )
 from .vault import PendingPairing, PendingRecovery, VaultEngine
 
@@ -795,6 +798,7 @@ class SecureLockerWindow(QMainWindow):
         self.gate_err_lbl.hide()
         self._set_app_locked(False)
         self._set_footer("Application unlocked with PIN.")
+        QTimer.singleShot(350, self._maybe_announce_just_updated)
 
     def _position_toast(self) -> None:
         if hasattr(self, "toast_banner"):
@@ -1946,7 +1950,7 @@ class SecureLockerWindow(QMainWindow):
 
     def _build_right_inspector(self) -> QWidget:
         col = QWidget()
-        col.setFixedWidth(324)
+        col.setFixedWidth(352)
         lay = QVBoxLayout(col)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(10)
@@ -1986,9 +1990,12 @@ class SecureLockerWindow(QMainWindow):
         a_lay.setSpacing(9)
 
         a_hdr = QHBoxLayout()
+        a_hdr.setSpacing(6)
         self.action_lock_icon = QLabel()
         a_title = QLabel("Lock / Unlock / Verify")
         a_title.setObjectName("CardTitle")
+        self.action_target_pill = QLabel("Idle")
+        self.action_target_pill.setObjectName("NeutralBadge")
         self.btn_help = QPushButton()
         self.btn_help.setObjectName("IconBtn")
         self.btn_help.setFixedSize(22, 22)
@@ -1998,12 +2005,13 @@ class SecureLockerWindow(QMainWindow):
         a_hdr.addWidget(self.action_lock_icon)
         a_hdr.addWidget(a_title)
         a_hdr.addStretch(1)
+        a_hdr.addWidget(self.action_target_pill)
         a_hdr.addWidget(self.btn_help)
         a_lay.addLayout(a_hdr)
 
         r_v = QHBoxLayout()
         lbl_v = QLabel("Vault")
-        lbl_v.setFixedWidth(74)
+        lbl_v.setFixedWidth(70)
         self.vault_combo = QComboBox()
         self.vault_combo.setPlaceholderText("Pair 2FA first or pick target...")
         self.vault_combo.activated.connect(self._on_vault_combo_activated)
@@ -2013,7 +2021,7 @@ class SecureLockerWindow(QMainWindow):
 
         r_p = QHBoxLayout()
         lbl_p = QLabel("Passphrase")
-        lbl_p.setFixedWidth(74)
+        lbl_p.setFixedWidth(70)
         self.pass_box = _PasswordBox("Minimum 12 characters")
         self.pass_box.edit.textChanged.connect(self._update_action_controls)
         self.pass_box.edit.returnPressed.connect(self._on_enter_in_action)
@@ -2023,7 +2031,7 @@ class SecureLockerWindow(QMainWindow):
 
         r_m = QHBoxLayout()
         spacer_m = QLabel("")
-        spacer_m.setFixedWidth(74)
+        spacer_m.setFixedWidth(70)
         self.strength_bar = _StrengthBarWidget()
         self.pass_ready_lbl = QLabel("Min 12 chars")
         self.pass_ready_lbl.setObjectName("MutedLabel")
@@ -2034,7 +2042,7 @@ class SecureLockerWindow(QMainWindow):
 
         r_o = QHBoxLayout()
         lbl_o = QLabel("2FA Code")
-        lbl_o.setFixedWidth(74)
+        lbl_o.setFixedWidth(70)
         self.otp_edit = QLineEdit()
         self.otp_edit.setPlaceholderText("Enter 6-digit code")
         self.otp_edit.setMaxLength(6)
@@ -2603,14 +2611,18 @@ class SecureLockerWindow(QMainWindow):
                 dpapi_ok = bool(item.get("dpapi_state_present"))
                 if not dpapi_ok:
                     needs_rec += 1
-                mode_tag = "File" if mode == "file" else ("Folder" if mode == "folder" else "2FA Key")
-                state_tag = status.capitalize() if dpapi_ok else "Needs Recovery"
-                disp = f"{label} ({mode_tag} • {state_tag})" if mode else f"{label} ({'Ready' if dpapi_ok else 'Needs Recovery'})"
+                disp = label
                 if disp in self._vault_map:
-                    disp = f"{label} [{rec_id[-6:]}]"
+                    disp = f"{label} ({rec_id[-6:]})"
                 self._vault_map[disp] = vid
                 self._combo_record_map[disp] = item
                 self.vault_combo.addItem(disp)
+                mode_tag = "File" if mode == "file" else ("Folder" if mode == "folder" else "2FA Key")
+                state_tag = status.capitalize() if dpapi_ok else "Needs Recovery"
+                tip_path = item.get("container_path") or item.get("target_path") or rec_id
+                self.vault_combo.setItemData(
+                    idx, f"{label}  •  {mode_tag} ({state_tag})\n{tip_path}", Qt.ItemDataRole.ToolTipRole
+                )
                 if select_vault_id and (rec_id == select_vault_id or vid == select_vault_id):
                     target_idx = idx
 
@@ -2625,6 +2637,7 @@ class SecureLockerWindow(QMainWindow):
 
         if self._target_path and Path(self._target_path).exists():
             self._sync_combo_for_active_target(Path(self._target_path))
+        self._update_action_target_pill()
 
         total = len(self._vault_entries)
         favs = sum(1 for v in self._vault_entries if v.get("favorite"))
@@ -2984,7 +2997,7 @@ class SecureLockerWindow(QMainWindow):
         if p.name.endswith(CONTAINER_EXT):
             return
 
-        # Brand-new file or folder not locked before -> update Vault name dynamically to target's name
+        # Brand-new file or folder not locked before -> update Vault name cleanly to target's name
         base_vid = self._selected_vault_id()
         if not base_vid and self._vault_entries:
             base_vid = str(self._vault_entries[0]["vault_id"])
@@ -2992,19 +3005,65 @@ class SecureLockerWindow(QMainWindow):
             return
 
         mode_lbl = "File" if p.is_file() else "Folder"
-        transient_disp = f"{p.name} ({mode_lbl} • New Lock)"
+        transient_disp = p.name or str(p)
+        if transient_disp in self._combo_record_map:
+            transient_disp = f"{transient_disp} (New)"
         self._syncing_vault_combo = True
         try:
             for i in range(self.vault_combo.count() - 1, -1, -1):
-                txt = self.vault_combo.itemText(i)
-                if txt.endswith("• New Lock)"):
+                if self.vault_combo.itemData(i, Qt.ItemDataRole.UserRole) == "__new_lock__":
+                    old_txt = self.vault_combo.itemText(i)
                     self.vault_combo.removeItem(i)
-                    self._vault_map.pop(txt, None)
+                    self._vault_map.pop(old_txt, None)
             self._vault_map[transient_disp] = base_vid
             self.vault_combo.insertItem(0, transient_disp)
+            self.vault_combo.setItemData(0, "__new_lock__", Qt.ItemDataRole.UserRole)
+            self.vault_combo.setItemData(
+                0, f"{p.name} ({mode_lbl} • New Lock)\n{p}", Qt.ItemDataRole.ToolTipRole
+            )
             self.vault_combo.setCurrentIndex(0)
         finally:
             self._syncing_vault_combo = False
+
+    def _update_action_target_pill(self) -> None:
+        if not hasattr(self, "action_target_pill"):
+            return
+        disp = self.vault_combo.currentText()
+        entry = self._combo_record_map.get(disp)
+        is_transient = (
+            self.vault_combo.currentData(Qt.ItemDataRole.UserRole) == "__new_lock__"
+        )
+        if self._target_kind == "vault":
+            lbl_txt = "Locked (.vlslock)"
+            obj = "GreenBadge"
+        elif is_transient and self._target_kind in ("file", "folder"):
+            lbl_txt = f"{'File' if self._target_kind == 'file' else 'Folder'} • New"
+            obj = "NeutralBadge"
+        elif entry is not None:
+            mode = entry.get("mode", "")
+            status = str(entry.get("status", "paired"))
+            dpapi_ok = bool(entry.get("dpapi_state_present"))
+            m_txt = "File" if mode == "file" else ("Folder" if mode == "folder" else "Key")
+            if not dpapi_ok:
+                lbl_txt = f"{m_txt} • Recover"
+                obj = "AmberBadge"
+            elif status == "locked":
+                lbl_txt = f"{m_txt} • Locked"
+                obj = "GreenBadge"
+            else:
+                lbl_txt = f"{m_txt} • {status.capitalize()}"
+                obj = "NeutralBadge"
+        elif self._target_kind in ("file", "folder"):
+            lbl_txt = "File" if self._target_kind == "file" else "Folder"
+            obj = "NeutralBadge"
+        else:
+            lbl_txt = "Idle"
+            obj = "NeutralBadge"
+
+        self.action_target_pill.setText(lbl_txt)
+        self.action_target_pill.setObjectName(obj)
+        self.action_target_pill.style().unpolish(self.action_target_pill)
+        self.action_target_pill.style().polish(self.action_target_pill)
 
     def _refresh_activity(self) -> None:
         items = self.engine.store.load_activity()
@@ -3065,6 +3124,7 @@ class SecureLockerWindow(QMainWindow):
 
         self.drop_badge.style().unpolish(self.drop_badge)
         self.drop_badge.style().polish(self.drop_badge)
+        self._update_action_target_pill()
         self._update_action_controls()
 
     def clear_target(self) -> None:
@@ -3073,6 +3133,7 @@ class SecureLockerWindow(QMainWindow):
         self.drop_label.setText("Drop files or folders here, or choose a target")
         self.drop_badge.hide()
         self.btn_clear_target.hide()
+        self._update_action_target_pill()
         self._update_action_controls()
 
     def _update_action_controls(self) -> None:
@@ -4291,6 +4352,8 @@ class SecureLockerWindow(QMainWindow):
             self._navigate(action_key)
         elif action_key == "updates":
             self._open_updates_dialog()
+        elif action_key == "release_notes":
+            self._open_release_notes_dialog()
         elif action_key == "troubleshooter":
             self._open_troubleshooter_dialog()
 
@@ -4717,8 +4780,8 @@ class SecureLockerWindow(QMainWindow):
 
         notes_box = QTextEdit()
         notes_box.setReadOnly(True)
-        notes_box.setMaximumHeight(82)
-        notes_box.setPlaceholderText("Release notes for the latest build will appear here.")
+        notes_box.setMaximumHeight(112)
+        notes_box.setPlaceholderText("Structured What's New highlights for the next release will appear here.")
         il.addWidget(notes_box)
 
         sha_row = QHBoxLayout()
@@ -4756,8 +4819,11 @@ class SecureLockerWindow(QMainWindow):
         b_dl = QPushButton("Download & Verify SHA-256")
         b_dl.setObjectName("PrimaryBtn")
         b_dl.setEnabled(False)
-        b_install = QPushButton("Install Update && Restart App")
+        b_install = QPushButton("Apply Update && Relaunch (In-Place)")
         b_install.setObjectName("SuccessActionBtn")
+        b_install.setToolTip(
+            "Automatically updates app files silently in place while preserving all vaults, 2FA, App PIN & backups."
+        )
         b_install.hide()
         b_open_dir = QPushButton("Open Folder")
         b_open_dir.setObjectName("SecondaryBtn")
@@ -4811,6 +4877,30 @@ class SecureLockerWindow(QMainWindow):
             b_install.setEnabled(True)
             b_open_dir.show()
 
+        def _format_highlights_html(
+            highlights: list[dict[str, str]], fallback_notes: str
+        ) -> str:
+            if not highlights:
+                return f"<p style='margin:2px 0;'>{html.escape(fallback_notes or 'No release notes provided.')}</p>"
+            cat_colors = {
+                "New": ("#DCFCE7", "#15803D"),
+                "Improved": ("#DBEAFE", "#1D4ED8"),
+                "Fixed": ("#FEF3C7", "#B45309"),
+                "Security": ("#FEE2E2", "#B91C1C"),
+            }
+            rows_html: list[str] = []
+            for entry in highlights:
+                cat = str(entry.get("category", "Update")).capitalize()
+                txt = html.escape(str(entry.get("text", "")))
+                bg, fg = cat_colors.get(cat, ("#E2E8F0", "#334155"))
+                rows_html.append(
+                    f"<div style='margin:3px 0;'>"
+                    f"<span style='background:{bg};color:{fg};font-weight:700;"
+                    f"padding:1px 6px;border-radius:4px;font-size:10px;'>{html.escape(cat.upper())}</span> "
+                    f"<span>{txt}</span></div>"
+                )
+            return "".join(rows_html)
+
         def _render_result(res: dict[str, Any]) -> None:
             nonlocal verified_pkg_path
             if res is not update_info:
@@ -4820,8 +4910,10 @@ class SecureLockerWindow(QMainWindow):
             if res.get("update_available"):
                 ver = str(res.get("latest_version", ""))
                 sz_txt = _format_bytes(int(res.get("size_bytes", 0)))
-                status_lbl.setText(f"Update available: v{ver} ({sz_txt})")
-                latest_pill.setText(f"New: v{ver}")
+                status_lbl.setText(
+                    f"Upgrading v{APP_VERSION} -> v{ver} ({sz_txt}) • Preserves all vaults & PIN"
+                )
+                latest_pill.setText(f"Upgrade -> v{ver}")
                 latest_pill.setObjectName("AmberBadge")
                 latest_pill.style().unpolish(latest_pill)
                 latest_pill.style().polish(latest_pill)
@@ -4837,7 +4929,12 @@ class SecureLockerWindow(QMainWindow):
                         f"Checked: {format_timeline_timestamp(chk_raw, self._timeline_pref, include_seconds=True)}"
                     )
                 time_lbl.setText("  •  ".join(meta_parts) or tz_badge_text(self._timeline_pref))
-                notes_box.setPlainText(res.get("release_notes") or "No release notes provided.")
+                notes_box.setHtml(
+                    _format_highlights_html(
+                        list(res.get("highlights") or []),
+                        str(res.get("release_notes") or ""),
+                    )
+                )
                 sha_edit.setText(str(res.get("sha256", "")))
                 sha_edit.setCursorPosition(0)
 
@@ -4914,6 +5011,10 @@ class SecureLockerWindow(QMainWindow):
                 QMessageBox.warning(dlg, APP_NAME, "Downloaded update file was not found.")
                 return
             apply_verified_update(verified_pkg_path)
+            self._set_footer(
+                "Applying seamless in-place update — SecureLocker will relaunch automatically...",
+                tone="busy",
+            )
             dlg.accept()
             self._exit_application()
 
@@ -4970,7 +5071,8 @@ class SecureLockerWindow(QMainWindow):
                     dlg,
                     APP_NAME,
                     f"Downloaded and SHA-256 verified {pkg_path.name}.\n\n"
-                    "Install update and close SecureLocker now?",
+                    "Apply seamless in-place update and automatically relaunch SecureLocker now?\n"
+                    "(All vaults, 2FA keys, App PIN & 15-day backups stay preserved.)",
                 )
                 if reply == QMessageBox.StandardButton.Yes:
                     _on_install_now()
@@ -5015,17 +5117,45 @@ class SecureLockerWindow(QMainWindow):
             "F1  —  Step-by-Step User Guide",
         )
 
+    def _load_current_changelog_summary(self) -> str:
+        ch_path = resolve_asset_path("CHANGELOG.md")
+        if ch_path is not None:
+            summary, _ = extract_changelog_for_version(ch_path, APP_VERSION)
+            if summary:
+                return summary
+        return (
+            "• New: Seamless silent in-place updates & What's New summary\n"
+            "• Improved: Clean Vault dropdown naming & Right Inspector layout\n"
+            "• Fixed: Per-target vault tracking & intelligent Deleted-vs-Recovered sync"
+        )
+
     def _open_release_notes_dialog(self) -> None:
         QMessageBox.information(
             self,
             f"{APP_NAME} v{APP_VERSION} — What's New",
-            f"SecureLocker v{APP_VERSION}\n\n"
-            "• Scrypt + HKDF-SHA256 + 4 MiB AES-256-GCM encryption\n"
-            "• RFC 6238 2FA Google Authenticator with strict anti-replay\n"
-            "• Windows NTFS Delete-Guard ACLs & 15-day shadow backup retention\n"
-            "• Deleted Files Viewer with per-file selective restore\n"
-            "• Desktop Menu Bar, Notification Center, Toast Banners & Live Updater",
+            f"SecureLocker v{APP_VERSION}\n\n{self._load_current_changelog_summary()}",
         )
+
+    def _maybe_announce_just_updated(self) -> None:
+        if self._app_locked:
+            return
+        cfg = self.engine.store.load_settings()
+        prev_ver = str(cfg.get("last_seen_app_version", "") or "").strip()
+        if prev_ver == APP_VERSION:
+            return
+        cfg["last_seen_app_version"] = APP_VERSION
+        self.engine.store.save_settings(cfg)
+        if prev_ver and is_newer_version(APP_VERSION, prev_ver):
+            self._set_footer(f"Upgraded v{prev_ver} -> v{APP_VERSION} (all vaults & settings preserved).")
+            self._push_notification(
+                f"Updated to SecureLocker v{APP_VERSION}",
+                f"Upgraded seamlessly from v{prev_ver}. Click 'What's New' to see changes.",
+                level="success",
+                action_key="release_notes",
+                action_label="What's New",
+                dedupe_key=f"upgraded_to_{APP_VERSION}",
+                show_toast=not self.isHidden(),
+            )
 
     def _open_about_dialog(self) -> None:
         QMessageBox.about(
@@ -5144,6 +5274,7 @@ def main(argv: list[str] | None = None) -> int:
         app.aboutToQuit.connect(bridge.stop)
 
     win.show()
+    QTimer.singleShot(900, win._maybe_announce_just_updated)
     QTimer.singleShot(2500, win._maybe_auto_check_updates)
     return app.exec()
 

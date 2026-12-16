@@ -22,6 +22,7 @@ sys.path.insert(0, str(ROOT_DIR))
 from secure_locker.constants import APP_NAME, APP_VERSION, GITHUB_REPO
 from secure_locker.dpapi import utc_now_iso
 from secure_locker.icons import generate_multi_res_ico
+from secure_locker.updater import extract_changelog_for_version
 
 
 def _sha256_file(path: Path) -> str:
@@ -186,6 +187,7 @@ def write_checksums_and_manifest(
     primary_artifact: Path | None,
     all_artifacts: list[Path],
     release_notes: str = "",
+    highlights: list[dict[str, str]] | None = None,
 ) -> tuple[Path, Path]:
     """Write SHA256SUMS.txt and update-manifest.json matching secure_locker.updater schema."""
     dist_dir.mkdir(parents=True, exist_ok=True)
@@ -212,11 +214,21 @@ def write_checksums_and_manifest(
             f"v{version}/{APP_NAME}Setup-v{version}.exe"
         )
 
+    parsed_notes, parsed_highlights = extract_changelog_for_version(
+        ROOT_DIR / "CHANGELOG.md", version
+    )
+    final_notes = (
+        release_notes
+        or parsed_notes
+        or f"SecureLocker v{version} Windows desktop release (Scrypt + AES-256-GCM + DPAPI + 15d Backups)."
+    )
+    final_highlights = highlights if highlights is not None else parsed_highlights
+
     manifest = {
         "version": version,
         "published_utc": utc_now_iso(),
-        "release_notes": release_notes
-        or f"SecureLocker v{version} Windows desktop release (Scrypt + AES-256-GCM + DPAPI + 15d Backups).",
+        "release_notes": final_notes,
+        "highlights": final_highlights,
         "download_url": dl_url,
         "sha256": art_sha,
         "size_bytes": art_size,
@@ -272,6 +284,8 @@ def build_desktop(
         str(spec_dir),
         "--add-data",
         f"{ico_path.parent}{os.pathsep}secure_locker/assets",
+        "--add-data",
+        f"{ROOT_DIR / 'CHANGELOG.md'}{os.pathsep}.",
         "--hidden-import",
         "PySide6.QtSvg",
         "--hidden-import",
