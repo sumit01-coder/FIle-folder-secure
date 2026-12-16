@@ -113,6 +113,8 @@ class TimelineAppLockAndUpdaterUxTests(unittest.TestCase):
             self.assertTrue(win._app_locked)
             self.assertEqual(win.top_stack.currentIndex(), 1)
             self.assertFalse(win.menuBar().isEnabled())
+            for act in getattr(win, "_tray_locked_actions", ()):
+                self.assertFalse(act.isEnabled())
 
             # Wrong PIN keeps window locked
             win.gate_pin_edit.setText("9999")
@@ -126,6 +128,8 @@ class TimelineAppLockAndUpdaterUxTests(unittest.TestCase):
             self.assertFalse(win._app_locked)
             self.assertEqual(win.top_stack.currentIndex(), 0)
             self.assertTrue(win.menuBar().isEnabled())
+            for act in getattr(win, "_tray_locked_actions", ()):
+                self.assertTrue(act.isEnabled())
 
             # Timeline preference change persists
             idx_ist = win.combo_timeline_tz.findData("ist")

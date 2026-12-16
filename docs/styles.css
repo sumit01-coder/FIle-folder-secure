@@ -859,6 +859,11 @@ a {
   color: #B45309;
 }
 
+.badge.security {
+  background: #FEE2E2;
+  color: #B91C1C;
+}
+
 .artifact-meta {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

@@ -262,9 +262,9 @@ python -m pip install "pyinstaller>=6.0"
 python -B scripts/build_desktop.py
 ```
 
-Produces `dist/SecureLocker/SecureLocker.exe` (with embedded multi-res DIB/PNG shield icon & Windows `VERSIONINFO`), portable archive `dist/SecureLocker-Portable-v1.0.6-win64.zip`, `dist/SHA256SUMS.txt`, `dist/update-manifest.json`, and (when Inno Setup `ISCC.exe` is installed) `dist/SecureLockerSetup-v1.0.6.exe`.
+Produces `dist/SecureLocker/SecureLocker.exe` (with embedded multi-res DIB/PNG shield icon & Windows `VERSIONINFO`), portable archive `dist/SecureLocker-Portable-v1.0.7-win64.zip`, `dist/SHA256SUMS.txt`, `dist/update-manifest.json`, and (when Inno Setup `ISCC.exe` is installed) `dist/SecureLockerSetup-v1.0.7.exe`.
 
-> **Authenticode Signing & Windows SmartScreen Note:** Releases publish exact `SHA-256` checksums in `SHA256SUMS.txt` alongside full PE `VERSIONINFO` metadata. Optional CI Authenticode signing runs automatically in [release-desktop.yml](.github/workflows/release-desktop.yml) whenever repository secrets `SIGNING_PFX_BASE64` and `SIGNING_PFX_PASSWORD` are configured with a trusted Code Signing Certificate. Unsigned community builds trigger Windows Defender SmartScreen until signed by a trusted CA — always verify `Get-FileHash SecureLockerSetup-v1.0.6.exe -Algorithm SHA256` against `SHA256SUMS.txt` before choosing **More info -> Run anyway**.
+> **Authenticode Signing & Windows SmartScreen Note:** Releases publish exact `SHA-256` checksums in `SHA256SUMS.txt` alongside full PE `VERSIONINFO` metadata. Optional CI Authenticode signing runs automatically in [release-desktop.yml](.github/workflows/release-desktop.yml) whenever repository secrets `SIGNING_PFX_BASE64` and `SIGNING_PFX_PASSWORD` are configured with a trusted Code Signing Certificate. Unsigned community builds trigger Windows Defender SmartScreen until signed by a trusted CA — always verify `Get-FileHash SecureLockerSetup-v1.0.7.exe -Algorithm SHA256` against `SHA256SUMS.txt` before choosing **More info -> Run anyway**.
 
 ---
 

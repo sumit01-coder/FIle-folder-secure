@@ -63,13 +63,19 @@ class SingleInstanceBridge:
                     continue
                 buf = bytearray()
                 handled = False
+                max_ipc_bytes = 64 * 1024
 
                 def _try_dispatch() -> None:
                     nonlocal handled
                     if handled:
                         return
                     if conn.bytesAvailable() > 0:
-                        buf.extend(bytes(conn.readAll()))
+                        buf.extend(bytes(conn.read(max_ipc_bytes + 1 - len(buf))))
+                        if len(buf) > max_ipc_bytes:
+                            handled = True
+                            conn.disconnectFromServer()
+                            conn.deleteLater()
+                            return
                     if b"\n" not in buf and conn.state() == QLocalSocket.LocalSocketState.ConnectedState:
                         return
                     raw = bytes(buf).strip()

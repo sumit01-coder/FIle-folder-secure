@@ -215,7 +215,13 @@
                 const cat = String(item.category || "Update");
                 const cls = cat.toLowerCase();
                 const badgeCls =
-                  cls === "new" ? "new" : cls === "improved" ? "improved" : "fixed";
+                  cls === "new"
+                    ? "new"
+                    : cls === "improved"
+                    ? "improved"
+                    : cls === "security"
+                    ? "security"
+                    : "fixed";
                 return `<li><span class="badge ${badgeCls}">${escapeHtml(cat.toUpperCase())}</span> ${escapeHtml(item.text || "")}</li>`;
               })
               .join("");

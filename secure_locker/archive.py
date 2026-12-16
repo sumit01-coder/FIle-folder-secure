@@ -346,6 +346,8 @@ def validate_tar_member_name(name: str, dest_root: Path) -> Path:
     for part in parts:
         if part == "..":
             raise PathSafetyError(f"Parent traversal '..' blocked in tar member: {name!r}")
+        if ":" in part:
+            raise PathSafetyError(f"NTFS stream/drive colon ':' blocked in tar member: {name!r}")
         stem = part.split(".", 1)[0].upper()
         if stem in WINDOWS_RESERVED_NAMES:
             raise PathSafetyError(f"Windows reserved device name blocked: {name!r}")

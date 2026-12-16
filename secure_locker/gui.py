@@ -784,6 +784,8 @@ class SecureLockerWindow(QMainWindow):
             self.top_stack.setCurrentIndex(0)
         if hasattr(self, "menuBar"):
             self.menuBar().setEnabled(not locked)
+        for act in getattr(self, "_tray_locked_actions", ()):
+            act.setEnabled(not locked)
 
     def _on_unlock_app_gate(self) -> None:
         try:
@@ -2372,6 +2374,10 @@ class SecureLockerWindow(QMainWindow):
         a_quit = t_menu.addAction("Exit SecureLocker")
         a_quit.triggered.connect(self._exit_application)
 
+        self._tray_locked_actions = [a_del, self.tray_act_notif, a_upd, a_diag]
+        for act in self._tray_locked_actions:
+            act.setEnabled(not self._app_locked)
+
         tray.setContextMenu(t_menu)
         tray.activated.connect(
             lambda reason: self._restore_from_tray()
@@ -2431,6 +2437,8 @@ class SecureLockerWindow(QMainWindow):
             event.acceptProposedAction()
 
     def dropEvent(self, event: QDropEvent) -> None:
+        if self._app_locked:
+            return
         urls = event.mimeData().urls()
         if urls:
             local = urls[0].toLocalFile()
@@ -2554,6 +2562,8 @@ class SecureLockerWindow(QMainWindow):
     # ---- Navigation ----
 
     def _navigate(self, key: str) -> None:
+        if self._app_locked:
+            return
         self._active_nav = key
         self._update_nav_icons()
         if key in ("workspace", "vaults", "recent", "favorites"):
@@ -4358,6 +4368,8 @@ class SecureLockerWindow(QMainWindow):
             self._open_troubleshooter_dialog()
 
     def _open_notifications_dialog(self) -> None:
+        if self._app_locked:
+            return
         dlg = QDialog(self)
         dlg.setWindowTitle(f"{APP_NAME} — Notification Center")
         dlg.resize(560, 440)
@@ -4502,6 +4514,8 @@ class SecureLockerWindow(QMainWindow):
         self._push_notification("Diagnostic Report Exported", str(out_path), level="success")
 
     def _open_troubleshooter_dialog(self) -> None:
+        if self._app_locked:
+            return
         dlg = QDialog(self)
         dlg.setWindowTitle(f"{APP_NAME} — Troubleshooter & Health Diagnostics")
         dlg.setWindowIcon(render_app_icon("brand_shield"))
@@ -4729,6 +4743,8 @@ class SecureLockerWindow(QMainWindow):
             self.btn_update_pill.hide()
 
     def _open_updates_dialog(self) -> None:
+        if self._app_locked:
+            return
         from urllib.parse import urlparse
 
         dlg = QDialog(self)

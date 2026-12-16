@@ -217,6 +217,11 @@ class VaultOperationsTests(unittest.TestCase):
                 )
             self.assertFalse((self.root / "escaped_evil.txt").exists())
 
+        from secure_locker.archive import validate_tar_member_name
+
+        with self.assertRaises(PathSafetyError):
+            validate_tar_member_name("subdir/doc.txt:evil_ads.exe", self.root / "dest")
+
     def test_os_profile_wipe_recovery(self) -> None:
         folder = self.root / "critical_vault"
         folder.mkdir()

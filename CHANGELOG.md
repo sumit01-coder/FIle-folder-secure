@@ -1,5 +1,10 @@
 # SecureLocker Changelog
 
+## v1.0.7
+- **Improved:** Reduced desktop download & portable ZIP size by ~37% (`46+ MB` uncompressed Qt/QML/PDF/software-GL trim) without changing any UI features or runtime dependencies.
+- **Improved:** Automatic HTTP `Range` resume, retry recovery on slow/stalled connections, and throttled progress updates in the in-app updater.
+- **Security:** Hardened System Tray actions and drag-and-drop against App Lock PIN bypass, enforced HTTPS/loopback validation across update HTTP redirects, blocked Windows NTFS Alternate Data Stream (`:`) colons in container paths, and bounded single-instance IPC socket reads.
+
 ## v1.0.6
 - **New:** Seamless silent in-place application updates — updating from inside SecureLocker upgrades app binaries automatically without re-running the full install wizard, keeping all vaults, 2FA keys, App PIN, settings, and 15-day backups intact.
 - **New:** Structured "What's New in This Update" highlights inside the Updater card and a one-time post-update summary right after upgrading.
