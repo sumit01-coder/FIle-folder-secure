@@ -148,16 +148,16 @@
             <h3>Why teams and individuals need it</h3>
             <ul class="value-list">
               <li>
+                <strong>100% in your hands — zero online transfers</strong>
+                <span>Every vault stays locally on your Windows PC or drive. There is no cloud server, no account sync, and no upload of your files, passphrases, PINs, or 2FA secrets to anyone online.</span>
+              </li>
+              <li>
                 <strong>No exposed filenames or metadata</strong>
                 <span>Standard encrypted <code>.zip</code> files leak every document name and folder structure. SecureLocker encrypts the entire directory tree inside <code>VLSVLT01</code> chunks.</span>
               </li>
               <li>
-                <strong>Folder theft alone isn’t enough</strong>
-                <span>Even if someone copies your synced folder or USB drive, decryption still requires the Windows <code>DPAPI</code> pepper sealed outside the folder plus a live 6-digit 2FA code.</span>
-              </li>
-              <li>
-                <strong>Protection from accidental deletion &amp; PC resets</strong>
-                <span><code>icacls</code> Delete-Guard ACLs stop stray deletes, 15-day encrypted backups recover removed files individually, and your <code>SLK-REC-...</code> key restores access after a Windows wipe.</span>
+                <strong>Folder theft &amp; brute-force alone aren’t enough</strong>
+                <span>Even if someone copies your folder or USB drive, decryption requires the missing <code>DPAPI</code> pepper sealed outside the folder, memory-hard <code>Scrypt</code>, and a non-replayed 6-digit 2FA code.</span>
               </li>
             </ul>
           </div>
@@ -329,9 +329,38 @@
           <article class="defense-card">
             <h3>Tar-Slip &amp; Zip-Slip Immunity</h3>
             <p>
-              Validates every archive entry against <code>..</code> traversal, drive/UNC paths, Windows reserved names
+              Validates every archive entry against <code>..</code> traversal, drive/UNC/ADS (<code>:</code>) paths, Windows reserved names
               (<code>CON</code>, <code>NUL</code>, <code>COM1..LPT9</code>), symlinks, hardlinks, and device nodes prior to extraction.
             </p>
+          </article>
+        </div>
+
+        <div class="threat-response-grid">
+          <article class="threat-card">
+            <span class="threat-pill local-pill">100% Local-First Sovereignty</span>
+            <h3>Completely in your hands — zero online transfers</h3>
+            <p>
+              SecureLocker never uploads, syncs, or shares your documents, keys, or activity logs with any cloud server.
+              Everything runs locally on your own machine:
+            </p>
+            <ul class="threat-list">
+              <li><strong>Zero cloud storage or telemetry:</strong> No user accounts, no tracking, and no third-party servers ever hold a copy of your data.</li>
+              <li><strong>Keys stay bound to your PC:</strong> Passphrase HMACs, 2FA seeds, App PIN hashes, and <code>vault_pepper</code> live strictly inside Windows <code>DPAPI</code> blobs under your user SID.</li>
+              <li><strong>Optional read-only update checks:</strong> Internet access is used only when checking or downloading verified GitHub releases—vault contents never touch the network.</li>
+            </ul>
+          </article>
+
+          <article class="threat-card">
+            <span class="threat-pill brute-pill">Brute-Force &amp; Cracking Defense</span>
+            <h3>What happens if an attacker tries to force your files</h3>
+            <p>
+              Whether an attacker sits at your keyboard or copies your <code>.vlslock</code> container offline, every layer fails closed:
+            </p>
+            <ul class="threat-list">
+              <li><strong>Exponential lockout (App &amp; PIN):</strong> <code>5</code> wrong passphrases, 2FA codes, or App PINs trigger DPAPI-persisted lockouts doubling from <code>60s</code> up to <code>24 hours</code>—even rebooting doesn’t reset the counter.</li>
+              <li><strong>Memory-hard <code>Scrypt</code> + missing key half:</strong> Cracking a copied <code>.vlslock</code> offline burns ~<code>128 MiB</code> RAM per guess (<code>N=131072, r=8, p=1</code>) and still fails without the separate 256-bit <code>DPAPI</code> pepper.</li>
+              <li><strong>Bit-flip &amp; replay immunity:</strong> Any tampered byte breaks <code>AES-256-GCM</code> authentication (<code>TamperError</code>), and 6-digit 2FA codes cannot be reused once accepted.</li>
+            </ul>
           </article>
         </div>
       </div>
