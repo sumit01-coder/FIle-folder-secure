@@ -398,6 +398,26 @@ class VaultStateStore:
         if changed:
             self.save_index(index)
 
+    def remove_index_entry(self, record_or_vault_id: str) -> dict[str, Any] | None:
+        """Remove a tracked record entry from index.json without touching files on disk."""
+        index = self.load_index()
+        target_key: str | None = None
+        if record_or_vault_id in index:
+            target_key = record_or_vault_id
+        else:
+            for key, rec in index.items():
+                if (
+                    rec.get("record_id") == record_or_vault_id
+                    or rec.get("vault_id") == record_or_vault_id
+                ):
+                    target_key = key
+                    break
+        if target_key is None:
+            return None
+        removed = index.pop(target_key)
+        self.save_index(index)
+        return removed
+
     def load_activity(self) -> list[dict[str, str]]:
         """Load recent non-secret vault activity entries."""
         if not self.activity_path.is_file():

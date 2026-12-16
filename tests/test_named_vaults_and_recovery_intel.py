@@ -180,6 +180,56 @@ class NamedVaultsAndRecoveryIntelTests(unittest.TestCase):
         finally:
             win._exit_application()
 
+    def test_remove_vault_entry_from_list_blocks_locked_and_removes_unlocked(self) -> None:
+        from unittest import mock
+
+        from PySide6.QtWidgets import QMessageBox
+
+        from secure_locker.exceptions import ValidationError
+        from secure_locker.gui import SecureLockerWindow
+
+        qt_app = QApplication.instance() or QApplication([])
+        qt_app.setQuitOnLastWindowClosed(False)
+
+        t0 = 1_700_800_000.0
+        _, pair_res = self._pair(label="default", ts=t0)
+        vid = pair_res["vault_id"]
+
+        folder = self.root / "verdant-coach"
+        folder.mkdir()
+        keep_file = folder / "notes.txt"
+        keep_file.write_text("keep me safe on disk", encoding="utf-8")
+
+        lock_res = self.engine.lock(
+            folder, passphrase=self.passphrase, vault_id=vid, enable_delete_guard=False, now=t0 + 10
+        )
+        rec_id = lock_res["record_id"]
+
+        # Removing an actively Locked container must fail closed with ValidationError
+        with self.assertRaises(ValidationError):
+            self.engine.remove_vault_entry(rec_id)
+
+        # Unlock first, then removing from Vaults list leaves disk file untouched
+        otp_u = current_totp_code(self.engine.store.load_secret_state(vid).totp_secret_b32, timestamp=t0 + 40)
+        self.engine.unlock(
+            lock_res["container_path"], passphrase=self.passphrase, otp_code=otp_u, now=t0 + 40
+        )
+        self.assertTrue(keep_file.is_file())
+
+        win = SecureLockerWindow(state_root=self.state_dir, theme_name="light")
+        try:
+            self.assertGreaterEqual(win.vault_table.columnWidth(4), 126)
+            entry = next(v for v in win._vault_entries if v.get("record_id") == rec_id)
+            with mock.patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+                win._remove_vault_entry(entry)
+
+            self.assertFalse(any(v.get("record_id") == rec_id for v in win._vault_entries))
+            combo_items = [win.vault_combo.itemText(i) for i in range(win.vault_combo.count())]
+            self.assertNotIn("verdant-coach", combo_items)
+            self.assertTrue(keep_file.is_file())
+        finally:
+            win._exit_application()
+
 
 if __name__ == "__main__":
     unittest.main()

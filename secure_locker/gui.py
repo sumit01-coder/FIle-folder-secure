@@ -1160,7 +1160,7 @@ class SecureLockerWindow(QMainWindow):
         hh.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         hh.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         hh.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
-        self.vault_table.setColumnWidth(4, 112)
+        self.vault_table.setColumnWidth(4, 128)
         hh.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
         self.vault_table.setColumnWidth(5, 34)
         self.vault_table.itemClicked.connect(self._on_table_row_clicked)
@@ -2244,6 +2244,10 @@ class SecureLockerWindow(QMainWindow):
         act_open_state.triggered.connect(self._open_state_folder)
         m_vault.addAction(act_open_state)
 
+        act_remove_sel = QAction("Remove Selected from Vault List...", self)
+        act_remove_sel.triggered.connect(self._remove_selected_vault_entry)
+        m_vault.addAction(act_remove_sel)
+
         # View Menu
         m_view = mb.addMenu("&View")
         act_ws = QAction("Vault Workspace", self)
@@ -2926,7 +2930,7 @@ class SecureLockerWindow(QMainWindow):
         act_deleted = None
         if int(entry.get("deleted_file_count", 0)) > 0 or entry.get("backup_exists"):
             act_deleted = menu.addAction(
-                f"View Deleted Files & Backups ({int(entry.get('deleted_file_count', 0))})"
+                f"View Deleted Files && Backups ({int(entry.get('deleted_file_count', 0))})"
             )
         act_restore = None
         if entry.get("backup_exists") and entry.get("backup_path"):
@@ -2934,6 +2938,8 @@ class SecureLockerWindow(QMainWindow):
         fav_label = "Remove from Favorites" if entry.get("favorite") else "Add to Favorites"
         act_fav = menu.addAction(fav_label)
         act_open = menu.addAction("Show in Explorer")
+        menu.addSeparator()
+        act_remove = menu.addAction("Remove from Vault List")
 
         chosen = menu.exec(anchor.mapToGlobal(anchor.rect().bottomLeft()))
         if chosen == act_load:
@@ -2966,6 +2972,67 @@ class SecureLockerWindow(QMainWindow):
             )
             if cand and Path(cand).exists() and os.name == "nt":
                 subprocess.Popen(["explorer", "/select,", str(Path(cand).resolve())])
+        elif chosen == act_remove:
+            self._remove_vault_entry(entry)
+
+    def _remove_selected_vault_entry(self) -> None:
+        if self._app_locked:
+            return
+        cur_txt = self.vault_combo.currentText()
+        entry = self._combo_record_map.get(cur_txt)
+        if entry is None:
+            QMessageBox.information(
+                self, APP_NAME, "Select a tracked file or folder from All Vaults first."
+            )
+            return
+        self._remove_vault_entry(entry)
+
+    def _remove_vault_entry(self, entry: dict[str, Any]) -> None:
+        if self._app_locked:
+            return
+        rec_id = str(entry.get("record_id") or entry.get("vault_id") or "")
+        label = str(entry.get("label") or rec_id)
+        if entry.get("status") == "locked" and entry.get("container_exists"):
+            QMessageBox.warning(
+                self,
+                APP_NAME,
+                f"'{label}' is currently Locked ({Path(str(entry.get('container_path', ''))).name} is encrypted on disk).\n\n"
+                "Please unlock it first before removing it from the Vault list so you don't lose access to your encrypted files.",
+            )
+            return
+
+        reply = QMessageBox.question(
+            self,
+            f"{APP_NAME} — Remove from Vault List",
+            f"Remove '{label}' from SecureLocker's Vaults list?\n\n"
+            "• Your original files or folder on disk will NOT be deleted.\n"
+            "• Encrypted 15-day shadow backups (if any) stay preserved until retention expires.",
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        if not self._verify_delete_pin_if_required(
+            f"removing '{label}' from the Vaults list"
+        ):
+            return
+
+        try:
+            self.engine.remove_vault_entry(rec_id)
+        except Exception as exc:
+            QMessageBox.warning(self, APP_NAME, str(exc))
+            return
+
+        cur_norm = (self._target_path or "").strip().lower()
+        entry_paths = {
+            str(entry.get(k) or "").strip().lower()
+            for k in ("target_path", "container_path", "backup_path")
+            if entry.get(k)
+        }
+        if cur_norm and cur_norm in entry_paths:
+            self._clear_target()
+        self._refresh_vaults()
+        self._refresh_activity()
+        self._update_action_controls()
+        self._set_footer(f"Removed '{label}' from Vault list (files untouched on disk).")
 
     def _select_vault_in_combo(self, rec_or_vid: str) -> None:
         self._syncing_vault_combo = True

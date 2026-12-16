@@ -1222,3 +1222,42 @@ class VaultEngine:
                 item["backup_path"] = b_path
             results.append(item)
         return results
+
+    def remove_vault_entry(
+        self, record_or_vault_id: str, *, force_locked: bool = False
+    ) -> dict[str, Any]:
+        """Remove an unlocked or unpaired file/folder entry from the Vaults index safely."""
+        target = (record_or_vault_id or "").strip()
+        if not target:
+            raise ValidationError("No vault entry was selected to remove.")
+
+        matched = next(
+            (
+                v
+                for v in self.list_vaults()
+                if v.get("record_id") == target or v.get("vault_id") == target
+            ),
+            None,
+        )
+        if matched is None:
+            raise ValidationError(f"Vault entry '{target}' was not found.")
+
+        label = str(matched.get("label") or matched.get("vault_id") or target)
+        c_path = str(matched.get("container_path") or "")
+        if matched.get("status") == "locked" and matched.get("container_exists") and not force_locked:
+            raise ValidationError(
+                f"'{label}' is currently Locked ({Path(c_path).name} exists on disk). "
+                "Unlock it first before removing it from your Vault list."
+            )
+
+        rec_key = str(matched.get("record_id") or target)
+        removed = self.store.remove_index_entry(rec_key)
+        if removed is None:
+            raise ValidationError(f"Vault entry '{label}' could not be removed.")
+
+        self.store.append_activity(
+            "Remove Vault",
+            label,
+            "Removed from tracked Vaults list (files untouched on disk)",
+        )
+        return removed
