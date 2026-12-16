@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QRectF, Qt
-from PySide6.QtGui import QIcon, QPainter, QPixmap
+from PySide6.QtGui import QIcon, QImage, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 import struct
+import sys
 from pathlib import Path
 
 # Open-source Lucide-compatible 24x24 SVG paths (stroke-based & multi-color brand glyphs)
@@ -230,29 +231,101 @@ def render_svg_icon(name: str, size: int = 18, color: str = "#334155") -> QIcon:
     return icon
 
 
+def render_app_icon(icon_name: str = "brand_shield") -> QIcon:
+    """Create a multi-resolution QIcon (16..256px) for Windows titlebar, Taskbar & tray."""
+    icon = QIcon()
+    for sz in (16, 24, 32, 48, 64, 128, 256):
+        icon.addPixmap(render_svg_pixmap(icon_name, size=sz, dpr=1.0))
+    return icon
+
+
+def resolve_ico_path(app_dir: Path | None = None) -> Path | None:
+    """Locate bundled securelocker.ico across source, AppData synced, and PyInstaller _internal layouts."""
+    candidates: list[Path] = []
+    if app_dir is not None:
+        base = Path(app_dir)
+        candidates.extend(
+            [
+                base / "securelocker.ico",
+                base / "_internal" / "secure_locker" / "assets" / "securelocker.ico",
+                base / "secure_locker" / "assets" / "securelocker.ico",
+                base / "assets" / "securelocker.ico",
+            ]
+        )
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        candidates.extend(
+            [
+                exe_dir / "securelocker.ico",
+                exe_dir / "_internal" / "secure_locker" / "assets" / "securelocker.ico",
+            ]
+        )
+    candidates.append(Path(__file__).resolve().parent / "assets" / "securelocker.ico")
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _encode_dib_bmp_frame(img: QImage, sz: int) -> bytes:
+    """Encode a square QImage as a 32-bit BI_RGB DIB frame (bottom-up BGRA + 1-bpp AND mask)."""
+    argb = img.convertToFormat(QImage.Format.Format_ARGB32)
+    bpl = argb.bytesPerLine()
+    raw = memoryview(argb.constBits())[: bpl * sz]
+    row_bytes = sz * 4
+    xor_buf = bytearray(sz * row_bytes)
+    for out_y in range(sz):
+        src_y = sz - 1 - out_y
+        src_off = src_y * bpl
+        dst_off = out_y * row_bytes
+        xor_buf[dst_off : dst_off + row_bytes] = raw[src_off : src_off + row_bytes]
+
+    # 1-bpp AND mask (padded to 32-bit DWORD boundaries per scanline; 0 = use 8-bit alpha)
+    and_stride = ((sz + 31) // 32) * 4
+    and_buf = bytes(and_stride * sz)
+    info_hdr = struct.pack(
+        "<IIIHHIIIIII",
+        40,  # biSize (BITMAPINFOHEADER)
+        sz,  # biWidth
+        sz * 2,  # biHeight (XOR + AND masks combined)
+        1,  # biPlanes
+        32,  # biBitCount
+        0,  # biCompression (BI_RGB)
+        len(xor_buf) + len(and_buf),  # biSizeImage
+        0,
+        0,
+        0,
+        0,
+    )
+    return info_hdr + bytes(xor_buf) + and_buf
+
+
 def generate_multi_res_ico(
     out_path: Path,
     icon_name: str = "brand_shield",
     sizes: tuple[int, ...] = (16, 24, 32, 48, 64, 128, 256),
 ) -> Path:
-    """Render SVG brand glyph into a standard Windows PNG-encoded multi-size .ico file."""
+    """Render SVG brand glyph into a Windows multi-size .ico (32-bit DIB for <=128, PNG for 256)."""
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    png_blobs: list[tuple[int, bytes]] = []
+    frames: list[tuple[int, bytes]] = []
     for sz in sizes:
         pix = render_svg_pixmap(icon_name, size=sz, dpr=1.0)
-        qbuf = QBuffer()
-        qbuf.open(QIODevice.OpenModeFlag.WriteOnly)
-        pix.save(qbuf, "PNG")
-        data = bytes(qbuf.data())
-        qbuf.close()
-        png_blobs.append((sz, data))
+        if sz >= 256:
+            qbuf = QBuffer()
+            qbuf.open(QIODevice.OpenModeFlag.WriteOnly)
+            pix.save(qbuf, "PNG")
+            data = bytes(qbuf.data())
+            qbuf.close()
+        else:
+            data = _encode_dib_bmp_frame(pix.toImage(), sz)
+        frames.append((sz, data))
 
-    header = struct.pack("<HHH", 0, 1, len(png_blobs))
-    offset = 6 + 16 * len(png_blobs)
+    header = struct.pack("<HHH", 0, 1, len(frames))
+    offset = 6 + 16 * len(frames)
     entries = bytearray()
     payload = bytearray()
-    for sz, blob in png_blobs:
+    for sz, blob in frames:
         dim = 0 if sz >= 256 else sz
         entries += struct.pack("<BBBBHHII", dim, dim, 0, 0, 1, 32, len(blob), offset)
         payload += blob

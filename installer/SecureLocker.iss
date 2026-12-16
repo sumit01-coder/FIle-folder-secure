@@ -42,14 +42,14 @@ Name: "assocvlslock"; Description: "Associate .vlslock containers with SecureLoc
 Source: "{#MySourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{group}\SecureLocker"; Filename: "{app}\SecureLocker.exe"; IconFilename: "{app}\secure_locker\assets\securelocker.ico"
+Name: "{group}\SecureLocker"; Filename: "{app}\SecureLocker.exe"; IconFilename: "{app}\securelocker.ico"
 Name: "{group}\Uninstall SecureLocker"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\SecureLocker"; Filename: "{app}\SecureLocker.exe"; IconFilename: "{app}\secure_locker\assets\securelocker.ico"; Tasks: desktopicon
+Name: "{autodesktop}\SecureLocker"; Filename: "{app}\SecureLocker.exe"; IconFilename: "{app}\securelocker.ico"; Tasks: desktopicon
 
 [Registry]
 Root: HKCU; Subkey: "Software\Classes\.vlslock"; ValueType: string; ValueName: ""; ValueData: "SecureLocker.Container"; Flags: uninsdeletevalue; Tasks: assocvlslock
 Root: HKCU; Subkey: "Software\Classes\SecureLocker.Container"; ValueType: string; ValueName: ""; ValueData: "SecureLocker Encrypted Vault"; Flags: uninsdeletekey; Tasks: assocvlslock
-Root: HKCU; Subkey: "Software\Classes\SecureLocker.Container\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\secure_locker\assets\securelocker.ico"",0"; Tasks: assocvlslock
+Root: HKCU; Subkey: "Software\Classes\SecureLocker.Container\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\securelocker.ico"",0"; Tasks: assocvlslock
 Root: HKCU; Subkey: "Software\Classes\SecureLocker.Container\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\SecureLocker.exe"" --target ""%1"""; Tasks: assocvlslock
 
 [Run]

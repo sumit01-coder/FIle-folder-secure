@@ -257,19 +257,21 @@ python -m pip install "pyinstaller>=6.0"
 python -B scripts/build_desktop.py
 ```
 
-Produces `dist/SecureLocker/SecureLocker.exe`, portable archive `dist/SecureLocker-Portable-v1.0.2-win64.zip`, `dist/SHA256SUMS.txt`, `dist/update-manifest.json`, and (when Inno Setup `ISCC.exe` is installed) `dist/SecureLockerSetup-v1.0.2.exe`.
+Produces `dist/SecureLocker/SecureLocker.exe` (with embedded multi-res DIB/PNG shield icon & Windows `VERSIONINFO`), portable archive `dist/SecureLocker-Portable-v1.0.3-win64.zip`, `dist/SHA256SUMS.txt`, `dist/update-manifest.json`, and (when Inno Setup `ISCC.exe` is installed) `dist/SecureLockerSetup-v1.0.3.exe`.
+
+> **Authenticode Signing & Windows SmartScreen Note:** Releases publish exact `SHA-256` checksums in `SHA256SUMS.txt` alongside full PE `VERSIONINFO` metadata. Optional CI Authenticode signing runs automatically in [release-desktop.yml](.github/workflows/release-desktop.yml) whenever repository secrets `SIGNING_PFX_BASE64` and `SIGNING_PFX_PASSWORD` are configured with a trusted Code Signing Certificate. Unsigned community builds trigger Windows Defender SmartScreen until signed by a trusted CA — always verify `Get-FileHash SecureLockerSetup-v1.0.3.exe -Algorithm SHA256` against `SHA256SUMS.txt` before choosing **More info -> Run anyway**.
 
 ---
 
 ## ✅ Verification & CI/CD Guardrails
 
-Run the full adversarial security, desktop shell, and UI test suite (`34` test cases):
+Run the full adversarial security, desktop shell, and UI test suite (`35` test cases):
 
 ```powershell
 python -B -m unittest discover -s tests -p "test_*.py" -v
 ```
 
-GitHub Actions ([vault-safety.yml](.github/workflows/vault-safety.yml) and [release-desktop.yml](.github/workflows/release-desktop.yml)) runs all `34` tests on `windows-latest`, guards against committed `*.vlslock` / `LOCKED_README.txt` / `*.lnk` / `*.dpapi` / build artifacts, builds & smoke-tests `SecureLocker.exe`, and publishes tagged `v*.*.*` desktop installers with `update-manifest.json`.
+GitHub Actions ([vault-safety.yml](.github/workflows/vault-safety.yml) and [release-desktop.yml](.github/workflows/release-desktop.yml)) runs all `35` tests on `windows-latest`, guards against committed `*.vlslock` / `LOCKED_README.txt` / `*.lnk` / `*.dpapi` / build artifacts, builds & smoke-tests `SecureLocker.exe`, and publishes tagged `v*.*.*` desktop installers with `update-manifest.json`.
 
 ---
 

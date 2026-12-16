@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -40,6 +42,124 @@ def ensure_app_icon(ico_path: Path) -> Path:
     app = QApplication.instance() or QApplication([])
     _ = app
     return generate_multi_res_ico(ico_path)
+
+
+def _parse_version_tuple(version: str) -> tuple[int, int, int, int]:
+    """Parse SemVer string into a 4-part Windows PE file/product version tuple."""
+    nums = [int(p) for p in re.findall(r"\d+", version)[:4]]
+    while len(nums) < 4:
+        nums.append(0)
+    return (nums[0], nums[1], nums[2], nums[3])
+
+
+def write_pyinstaller_version_file(out_file: Path, version: str) -> Path:
+    """Write a PyInstaller VSVersionInfo resource file for SecureLocker.exe metadata."""
+    v_tuple = _parse_version_tuple(version)
+    v_str = ".".join(str(x) for x in v_tuple)
+    content = (
+        "# UTF-8\n"
+        "VSVersionInfo(\n"
+        "  ffi=FixedFileInfo(\n"
+        f"    filevers={v_tuple!r},\n"
+        f"    prodvers={v_tuple!r},\n"
+        "    mask=0x3f,\n"
+        "    flags=0x0,\n"
+        "    OS=0x40004,\n"
+        "    fileType=0x1,\n"
+        "    subtype=0x0,\n"
+        "    date=(0, 0)\n"
+        "  ),\n"
+        "  kids=[\n"
+        "    StringFileInfo([\n"
+        "      StringTable(\n"
+        "        u'040904B0',\n"
+        "        [\n"
+        "          StringStruct(u'CompanyName', u'Sumit Patel'),\n"
+        "          StringStruct(u'FileDescription', u'SecureLocker — Encrypted File & Folder Vault'),\n"
+        f"          StringStruct(u'FileVersion', u'{v_str}'),\n"
+        f"          StringStruct(u'InternalName', u'{APP_NAME}'),\n"
+        "          StringStruct(u'LegalCopyright', u'Copyright (c) 2026 Sumit Patel (MIT License)'),\n"
+        f"          StringStruct(u'OriginalFilename', u'{APP_NAME}.exe'),\n"
+        f"          StringStruct(u'ProductName', u'{APP_NAME}'),\n"
+        f"          StringStruct(u'ProductVersion', u'{version}'),\n"
+        "        ]\n"
+        "      )\n"
+        "    ]),\n"
+        "    VarFileInfo([VarStruct(u'Translation', [1033, 1200])])\n"
+        "  ]\n"
+        ")\n"
+    )
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    out_file.write_text(content, encoding="utf-8")
+    return out_file
+
+
+def find_signtool_executable() -> Path | None:
+    """Locate Windows SDK signtool.exe if installed."""
+    on_path = shutil.which("signtool")
+    if on_path:
+        return Path(on_path)
+    kits_root = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Windows Kits" / "10" / "bin"
+    if kits_root.is_dir():
+        for cand in sorted(kits_root.glob("*/x64/signtool.exe"), reverse=True):
+            if cand.is_file():
+                return cand
+    return None
+
+
+def maybe_sign_pe_file(pe_path: Path, scratch_dir: Path | None = None) -> bool:
+    """Optionally Authenticode-sign a Windows PE binary when CI/local signing credentials exist."""
+    if os.name != "nt" or not pe_path.is_file():
+        return False
+    pfx_b64 = os.environ.get("SIGNING_PFX_BASE64", "").strip()
+    pfx_path_env = os.environ.get("SIGNING_PFX_PATH", "").strip()
+    pfx_pw = os.environ.get("SIGNING_PFX_PASSWORD", "")
+    if not pfx_b64 and not pfx_path_env:
+        return False
+    signtool = find_signtool_executable()
+    if signtool is None:
+        return False
+
+    tmp_pfx: Path | None = None
+    try:
+        if pfx_b64:
+            base = scratch_dir or pe_path.parent
+            base.mkdir(parents=True, exist_ok=True)
+            tmp_pfx = base / f".tmp_sign_{os.getpid()}.pfx"
+            tmp_pfx.write_bytes(base64.b64decode(pfx_b64))
+            cert_file = tmp_pfx
+        else:
+            cert_file = Path(pfx_path_env)
+            if not cert_file.is_file():
+                return False
+
+        cmd = [
+            str(signtool),
+            "sign",
+            "/fd",
+            "SHA256",
+            "/f",
+            str(cert_file),
+            "/tr",
+            "http://timestamp.digicert.com",
+            "/td",
+            "SHA256",
+            "/d",
+            APP_NAME,
+        ]
+        if pfx_pw:
+            cmd.extend(["/p", pfx_pw])
+        cmd.append(str(pe_path))
+        res = subprocess.run(cmd, check=False)
+        if res.returncode != 0:
+            raise RuntimeError(f"signtool failed with exit code {res.returncode} for {pe_path.name}")
+        return True
+    finally:
+        if tmp_pfx is not None and tmp_pfx.exists():
+            try:
+                tmp_pfx.unlink()
+            except OSError:
+                pass
 
 
 def find_iscc_executable() -> Path | None:
@@ -128,6 +248,7 @@ def build_desktop(
     spec_dir = ROOT_DIR / "build"
     out_dir.mkdir(parents=True, exist_ok=True)
     work_dir.mkdir(parents=True, exist_ok=True)
+    version_file = write_pyinstaller_version_file(work_dir / "vs_version.txt", version)
 
     pyinstaller_cmd = [
         sys.executable,
@@ -141,6 +262,8 @@ def build_desktop(
         APP_NAME,
         "--icon",
         str(ico_path),
+        "--version-file",
+        str(version_file),
         "--distpath",
         str(out_dir),
         "--workpath",
@@ -164,6 +287,10 @@ def build_desktop(
     if not exe_path.is_file():
         raise RuntimeError(f"Expected bundled executable missing: {exe_path}")
 
+    # Copy multi-res DIB .ico next to SecureLocker.exe as well as inside _internal/
+    shutil.copy2(ico_path, bundle_dir / "securelocker.ico")
+    signed_exe = maybe_sign_pe_file(exe_path, scratch_dir=work_dir)
+
     # Create portable ZIP archive
     portable_zip = out_dir / f"{APP_NAME}-Portable-v{version}-win64.zip"
     with zipfile.ZipFile(portable_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -174,6 +301,7 @@ def build_desktop(
     artifacts: list[Path] = [portable_zip]
     primary_art = portable_zip
     setup_exe_path: Path | None = None
+    signed_setup = False
 
     iss_file = ROOT_DIR / "installer" / "SecureLocker.iss"
     iscc = find_iscc_executable() if build_installer else None
@@ -194,6 +322,7 @@ def build_desktop(
             raise RuntimeError(f"Inno Setup ISCC failed with exit code {iscc_res.returncode}")
         cand = out_dir / f"{APP_NAME}Setup-v{version}.exe"
         if cand.is_file():
+            signed_setup = maybe_sign_pe_file(cand, scratch_dir=work_dir)
             setup_exe_path = cand
             artifacts.insert(0, cand)
             primary_art = cand
@@ -209,6 +338,8 @@ def build_desktop(
         "exe": str(exe_path),
         "portable_zip": str(portable_zip),
         "setup_exe": str(setup_exe_path) if setup_exe_path else "",
+        "signed_exe": str(signed_exe),
+        "signed_setup": str(signed_setup),
         "checksums": str(sums_path),
         "manifest": str(man_path),
     }

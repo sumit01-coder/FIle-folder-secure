@@ -49,6 +49,9 @@ jobs:
         run: python -B -m unittest discover -s tests -p "test_*.py" -v
 
       - name: Build .exe, Portable ZIP, Inno Setup Installer & update-manifest.json
+        env:
+          SIGNING_PFX_BASE64: ${{ secrets.SIGNING_PFX_BASE64 }}
+          SIGNING_PFX_PASSWORD: ${{ secrets.SIGNING_PFX_PASSWORD }}
         run: python -B scripts/build_desktop.py --version "${{ steps.ver.outputs.version }}"
 
       - name: Publish GitHub Release assets

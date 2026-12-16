@@ -11,6 +11,8 @@ from typing import Any, Callable
 
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 
+from .icons import resolve_ico_path
+
 
 def default_instance_server_name() -> str:
     """Return a deterministic per-user QLocalServer name for single-instance routing."""
@@ -117,8 +119,8 @@ def resolve_launch_command_parts() -> tuple[str, str]:
 
 
 def _icon_location_str() -> str:
-    ico = Path(__file__).resolve().parent / "assets" / "securelocker.ico"
-    if ico.is_file():
+    ico = resolve_ico_path()
+    if ico is not None:
         return f'"{ico}",0'
     if getattr(sys, "frozen", False):
         return f'"{Path(sys.executable).resolve()}",0'

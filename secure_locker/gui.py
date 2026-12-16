@@ -81,7 +81,7 @@ from .desktop_shell import (
 )
 from .diagnostics import apply_diagnostic_fix, export_diagnostic_report, run_diagnostics
 from .dpapi import VaultStateStore
-from .icons import render_svg_icon, render_svg_pixmap
+from .icons import render_app_icon, render_svg_icon, render_svg_pixmap
 from .qr_pure import generate_qr_matrix
 from .shortcuts import (
     install_start_menu_shortcut,
@@ -479,7 +479,7 @@ class SecureLockerWindow(QMainWindow):
         self.tray_icon: QSystemTrayIcon | None = None
 
         self.setWindowTitle(f"{APP_NAME} v{APP_VERSION} — Quick File & Folder Vault")
-        self.setWindowIcon(render_svg_icon("brand_shield", 32))
+        self.setWindowIcon(render_app_icon("brand_shield"))
         self.resize(1180, 760)
         self.setMinimumSize(1040, 680)
         self.setAcceptDrops(True)
@@ -1961,7 +1961,7 @@ class SecureLockerWindow(QMainWindow):
     def _build_tray(self) -> None:
         if not QSystemTrayIcon.isSystemTrayAvailable():
             return
-        tray = QSystemTrayIcon(render_svg_icon("brand_shield", 32), self)
+        tray = QSystemTrayIcon(render_app_icon("brand_shield"), self)
         tray.setToolTip(f"{APP_NAME} v{APP_VERSION} — Ready")
 
         t_menu = QMenu()
@@ -3622,7 +3622,7 @@ class SecureLockerWindow(QMainWindow):
     def _open_troubleshooter_dialog(self) -> None:
         dlg = QDialog(self)
         dlg.setWindowTitle(f"{APP_NAME} — Troubleshooter & Health Diagnostics")
-        dlg.setWindowIcon(render_svg_icon("brand_shield", 32))
+        dlg.setWindowIcon(render_app_icon("brand_shield"))
         dlg.resize(660, 530)
         lay = QVBoxLayout(dlg)
         lay.setSpacing(10)
@@ -3847,7 +3847,7 @@ class SecureLockerWindow(QMainWindow):
     def _open_updates_dialog(self) -> None:
         dlg = QDialog(self)
         dlg.setWindowTitle(f"{APP_NAME} — Application Updates & Release Channel")
-        dlg.setWindowIcon(render_svg_icon("brand_shield", 32))
+        dlg.setWindowIcon(render_app_icon("brand_shield"))
         dlg.setMinimumWidth(560)
         lay = QVBoxLayout(dlg)
         lay.setSpacing(10)
@@ -4109,6 +4109,20 @@ class SecureLockerWindow(QMainWindow):
 SecureLockerApp = SecureLockerWindow
 
 
+def _set_windows_app_user_model_id() -> None:
+    """Bind Windows Taskbar grouping and icon identity to SecureLocker."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+            "SumitPatel.SecureLocker.Desktop.1"
+        )
+    except Exception:
+        pass
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="secure-locker-gui", add_help=True)
     parser.add_argument(
@@ -4127,10 +4141,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    _set_windows_app_user_model_id()
     app = QApplication.instance() or QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setApplicationVersion(APP_VERSION)
-    app.setWindowIcon(render_svg_icon("brand_shield", 32))
+    app.setWindowIcon(render_app_icon("brand_shield"))
 
     if not args.no_single_instance and SingleInstanceBridge.send_activation(args.target or ""):
         return 0

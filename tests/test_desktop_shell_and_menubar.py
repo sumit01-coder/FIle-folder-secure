@@ -19,7 +19,7 @@ from PySide6.QtWidgets import QApplication
 from secure_locker.desktop_shell import SingleInstanceBridge
 from secure_locker.dpapi import VaultStateStore
 from secure_locker.gui import SecureLockerWindow
-from secure_locker.icons import generate_multi_res_ico
+from secure_locker.icons import generate_multi_res_ico, resolve_ico_path
 
 
 class DesktopShellAndMenubarTests(unittest.TestCase):
@@ -41,6 +41,30 @@ class DesktopShellAndMenubarTests(unittest.TestCase):
         self.assertEqual(reserved, 0)
         self.assertEqual(icon_type, 1)
         self.assertEqual(count, 4)
+        for idx, expected_sz in enumerate((16, 32, 64, 256)):
+            entry = data[6 + idx * 16 : 6 + (idx + 1) * 16]
+            dim_w, dim_h, _cc, _res, planes, bpp, byte_len, offset = struct.unpack(
+                "<BBBBHHII", entry
+            )
+            self.assertEqual(planes, 1)
+            self.assertEqual(bpp, 32)
+            frame = data[offset : offset + byte_len]
+            if expected_sz < 256:
+                self.assertEqual(dim_w, expected_sz)
+                self.assertEqual(dim_h, expected_sz)
+                bi_size, bi_w, bi_h, bi_planes, bi_bpp, bi_comp = struct.unpack(
+                    "<IIIHH I", frame[:20]
+                )
+                self.assertEqual(bi_size, 40)
+                self.assertEqual(bi_w, expected_sz)
+                self.assertEqual(bi_h, expected_sz * 2)
+                self.assertEqual(bi_planes, 1)
+                self.assertEqual(bi_bpp, 32)
+                self.assertEqual(bi_comp, 0)
+            else:
+                self.assertEqual(dim_w, 0)
+                self.assertEqual(dim_h, 0)
+                self.assertTrue(frame.startswith(b"\x89PNG\r\n\x1a\n"))
 
     def test_menubar_structure_actions_and_settings_persistence(self) -> None:
         qt_app = QApplication.instance() or QApplication([])
@@ -133,7 +157,7 @@ class DesktopShellAndMenubarTests(unittest.TestCase):
             bridge.stop()
 
     def test_build_desktop_manifest_only_schema(self) -> None:
-        from scripts.build_desktop import build_desktop
+        from scripts.build_desktop import build_desktop, write_pyinstaller_version_file
 
         dist_dir = self.root / "dist_out"
         res = build_desktop(out_dir=dist_dir, version="1.2.3", manifest_only=True)
@@ -142,6 +166,23 @@ class DesktopShellAndMenubarTests(unittest.TestCase):
         self.assertEqual(manifest["version"], "1.2.3")
         self.assertIn("download_url", manifest)
         self.assertEqual(len(manifest["sha256"]), 64)
+
+        ver_txt = self.root / "vs_version.txt"
+        write_pyinstaller_version_file(ver_txt, "1.0.3")
+        ver_body = ver_txt.read_text(encoding="utf-8")
+        self.assertIn("filevers=(1, 0, 3, 0)", ver_body)
+        self.assertIn("OriginalFilename', u'SecureLocker.exe'", ver_body)
+
+    def test_resolve_ico_path_pyinstaller_internal_and_sibling(self) -> None:
+        bundle_dir = self.root / "bundle"
+        internal_ico = bundle_dir / "_internal" / "secure_locker" / "assets" / "securelocker.ico"
+        internal_ico.parent.mkdir(parents=True, exist_ok=True)
+        internal_ico.write_bytes(b"internal")
+        self.assertEqual(resolve_ico_path(bundle_dir), internal_ico)
+
+        sibling_ico = bundle_dir / "securelocker.ico"
+        sibling_ico.write_bytes(b"sibling")
+        self.assertEqual(resolve_ico_path(bundle_dir), sibling_ico)
 
 
 if __name__ == "__main__":

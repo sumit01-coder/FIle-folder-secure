@@ -9,6 +9,7 @@ import subprocess
 import sys
 
 from .constants import APP_NAME, LOCKED_README_NAME, SHORTCUT_NAME, get_state_root
+from .icons import resolve_ico_path
 
 
 def find_pythonw_executable() -> Path:
@@ -81,10 +82,8 @@ def create_windows_shortcut(
         target_exe = str(exe_path)
         full_args = arguments
         work = working_dir or app_dir
-        ico_candidate = app_dir / "secure_locker" / "assets" / "securelocker.ico"
-        if not ico_candidate.is_file():
-            ico_candidate = app_dir / "assets" / "securelocker.ico"
-        icon_loc = f"{ico_candidate},0" if ico_candidate.is_file() else f"{exe_path},0"
+        ico_candidate = resolve_ico_path(app_dir)
+        icon_loc = f"{ico_candidate},0" if ico_candidate is not None else f"{exe_path},0"
     else:
         app_dir = sync_runtime_to_appdata(state_root)
         gui_script = app_dir / "locker_gui.pyw"
@@ -92,10 +91,10 @@ def create_windows_shortcut(
         target_exe = str(pythonw)
         full_args = f'"{gui_script}"' + (f" {arguments}" if arguments else "")
         work = working_dir or app_dir
-        ico_candidate = app_dir / "secure_locker" / "assets" / "securelocker.ico"
+        ico_candidate = resolve_ico_path(app_dir)
         icon_loc = (
             f"{ico_candidate},0"
-            if ico_candidate.is_file()
+            if ico_candidate is not None
             else os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "shell32.dll") + ",47"
         )
     shortcut_path.parent.mkdir(parents=True, exist_ok=True)
