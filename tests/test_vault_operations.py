@@ -38,7 +38,7 @@ def _sha256_file(path: Path) -> str:
 class VaultOperationsTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self._tmp.name)
+        self.root = Path(self._tmp.name).resolve()
         self.state_dir = self.root / "state"
         self.engine = VaultEngine(state_root=self.state_dir)
         self.passphrase = "vault-operations-passphrase-2026!"
@@ -140,7 +140,7 @@ class VaultOperationsTests(unittest.TestCase):
         unlock_res = self.engine.unlock(
             container, passphrase=self.passphrase, otp_code=otp1, now=t1
         )
-        self.assertEqual(Path(unlock_res["restored_path"]), big_file)
+        self.assertEqual(Path(unlock_res["restored_path"]).resolve(), big_file.resolve())
         self.assertEqual(_sha256_file(big_file), expected_sha)
 
     def test_synthetic_tarslip_and_symlink_blocked(self) -> None:
