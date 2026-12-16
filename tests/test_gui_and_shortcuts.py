@@ -17,6 +17,7 @@ from PySide6.QtWidgets import QApplication
 
 from secure_locker import cli
 from secure_locker.crypto_core import build_otpauth_uri, current_totp_code, generate_totp_secret
+from secure_locker.dpapi import VaultStateStore
 from secure_locker.gui import SecureLockerWindow, _render_qr_pixmap
 from secure_locker.qr_pure import generate_qr_matrix, render_qr_ascii
 from secure_locker.shortcuts import create_windows_shortcut, sync_runtime_to_appdata
@@ -30,6 +31,7 @@ class GuiAndShortcutsTests(unittest.TestCase):
         self.state_dir = self.root / "state"
 
     def tearDown(self) -> None:
+        VaultStateStore(self.state_dir).unprotect_all_backups()
         self._tmp.cleanup()
 
     def test_pure_qr_generation_and_ascii(self) -> None:
@@ -137,8 +139,14 @@ class GuiAndShortcutsTests(unittest.TestCase):
             win._navigate("settings")
             self.assertTrue(win.chk_delete_guard.isChecked())
             self.assertTrue(win.chk_shadow_backup.isChecked())
-            win.chk_keep_backup.setChecked(True)
-            self.assertTrue(win.engine.store.load_settings()["keep_backup_after_unlock"])
+            self.assertTrue(win.chk_keep_backup.isChecked())
+            self.assertEqual(win.spin_retention_days.value(), 15)
+            win.spin_retention_days.setValue(21)
+            self.assertEqual(win.engine.store.load_settings()["backup_retention_days"], 21)
+
+            win._navigate("backups")
+            win._switch_backup_tab(0)
+            win._switch_backup_tab(1)
             win._navigate("workspace")
 
             win.clear_target()

@@ -12,7 +12,7 @@ sys.dont_write_bytecode = True
 
 from secure_locker.archive import read_container_header
 from secure_locker.crypto_core import current_totp_code, verify_totp_code
-from secure_locker.dpapi import dpapi_protect, dpapi_unprotect
+from secure_locker.dpapi import VaultStateStore, dpapi_protect, dpapi_unprotect
 from secure_locker.exceptions import AuthenticationError, DpapiError, LockoutError, TamperError
 from secure_locker.vault import VaultEngine
 
@@ -26,6 +26,7 @@ class CryptoAndDpapiTests(unittest.TestCase):
         self.passphrase = "correct-horse-battery-staple-99"
 
     def tearDown(self) -> None:
+        VaultStateStore(self.state_dir).unprotect_all_backups()
         self._tmp.cleanup()
 
     def _pair_default(self, target: Path, base_ts: float = 1_700_000_010.0):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import fnmatch
 import hashlib
 import io
@@ -460,6 +461,7 @@ def seal_target_to_container(
     entry_count = 0
     folder_entries: list[tuple[Path, str, bool]] = []
     removable_dirs: list[Path] = []
+    catalog_entries: list[dict[str, Any]] = []
 
     try:
         if is_file:
@@ -473,6 +475,16 @@ def seal_target_to_container(
         ) as tf:
             for abs_path, arcname, is_dir in folder_entries:
                 ti = tf.gettarinfo(str(abs_path), arcname=arcname)
+                catalog_entries.append(
+                    {
+                        "rel_path": arcname,
+                        "is_dir": bool(is_dir),
+                        "size_bytes": 0 if is_dir else int(ti.size),
+                        "mtime_utc": datetime.fromtimestamp(
+                            float(ti.mtime), timezone.utc
+                        ).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    }
+                )
                 if is_dir:
                     tf.addfile(ti)
                 else:
@@ -542,7 +554,7 @@ def seal_target_to_container(
                 if dir_path.exists() and not any(dir_path.iterdir()):
                     _clear_readonly_and_remove(dir_path)
 
-    return header
+    return {**header, "_file_catalog": catalog_entries}
 
 
 def verify_container_with_dek(container_path: Path, dek: bytes | bytearray) -> dict[str, Any]:
@@ -567,6 +579,20 @@ def verify_container_with_dek(container_path: Path, dek: bytes | bytearray) -> d
     return header
 
 
+def _matches_only_paths(member_name: str, wanted: set[str] | None) -> bool:
+    if wanted is None:
+        return True
+    norm = PurePosixPath(member_name.lstrip("/")).as_posix().strip("/")
+    if not norm or norm == ".":
+        return False
+    if norm in wanted:
+        return True
+    for w in wanted:
+        if norm.startswith(w + "/") or w.startswith(norm + "/"):
+            return True
+    return False
+
+
 def unseal_container_to_dest(
     *,
     container_path: Path,
@@ -574,10 +600,20 @@ def unseal_container_to_dest(
     dek: bytes | bytearray,
     keep_vault: bool = False,
     pre_promote_hook: Callable[[], None] | None = None,
+    only_paths: set[str] | None = None,
 ) -> tuple[dict[str, Any], Path]:
-    """Verify, decrypt, and safely extract a VLSVLT01 container to destination."""
+    """Verify, decrypt, and safely extract a VLSVLT01 container (or selected paths) to dest."""
     header, header_sha256, payload_offset = read_container_header(container_path)
     target_mode = header.get("target_mode", "folder")
+    normalized_only: set[str] | None = None
+    if only_paths is not None:
+        normalized_only = {
+            PurePosixPath(p.replace("\\", "/").lstrip("/")).as_posix().strip("/")
+            for p in only_paths
+            if p and p.strip()
+        }
+        if not normalized_only:
+            raise ValidationError("No file paths were specified for selective restore.")
 
     dest_dir.mkdir(parents=True, exist_ok=True)
     staging = dest_dir.parent / f".slk_unpack_{os.getpid()}_{container_path.stem}"
@@ -598,29 +634,40 @@ def unseal_container_to_dest(
                         target = validate_tar_member_safe(member, staging)
                         if target == staging.resolve():
                             continue
+                        wanted = _matches_only_paths(member.name, normalized_only)
                         if member.isdir():
-                            target.mkdir(parents=True, exist_ok=True)
-                            dir_mtimes.append((target, float(member.mtime)))
+                            if wanted:
+                                target.mkdir(parents=True, exist_ok=True)
+                                dir_mtimes.append((target, float(member.mtime)))
+                                extracted_names.append(member.name)
                         elif member.isreg():
-                            target.parent.mkdir(parents=True, exist_ok=True)
                             src_f = tf.extractfile(member)
                             if src_f is None:
                                 raise TamperError(f"Missing file stream for member {member.name!r}")
-                            with open(target, "wb") as dst_f:
-                                shutil.copyfileobj(src_f, dst_f, length=65536)
-                            try:
-                                os.utime(target, (member.mtime, member.mtime))
-                            except OSError:
-                                pass
-                            if member.mode & stat.S_IWRITE == 0 and os.name == "nt":
+                            if wanted:
+                                target.parent.mkdir(parents=True, exist_ok=True)
+                                with open(target, "wb") as dst_f:
+                                    shutil.copyfileobj(src_f, dst_f, length=65536)
                                 try:
-                                    os.chmod(target, stat.S_IREAD)
+                                    os.utime(target, (member.mtime, member.mtime))
                                 except OSError:
                                     pass
-                        extracted_names.append(member.name)
+                                if member.mode & stat.S_IWRITE == 0 and os.name == "nt":
+                                    try:
+                                        os.chmod(target, stat.S_IREAD)
+                                    except OSError:
+                                        pass
+                                extracted_names.append(member.name)
+                            else:
+                                # Drain unrequested entry cleanly; GCM tags checked below
+                                while src_f.read(65536):
+                                    pass
             except tarfile.TarError as exc:
                 raise TamperError(f"Corrupted tar.gz stream during unlock: {exc}") from exc
             reader.drain_and_verify()
+
+        if normalized_only is not None and not extracted_names:
+            raise ValidationError("None of the requested files were found inside the snapshot.")
 
         for d_path, mtime in reversed(dir_mtimes):
             try:

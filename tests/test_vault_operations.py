@@ -26,7 +26,7 @@ from secure_locker.crypto_core import (
     derive_pass_key,
     encrypt_chunk,
 )
-from secure_locker.dpapi import utc_now_iso
+from secure_locker.dpapi import VaultStateStore, utc_now_iso
 from secure_locker.exceptions import DpapiError, PathSafetyError, RecoveryError
 from secure_locker.vault import VaultEngine
 
@@ -44,6 +44,7 @@ class VaultOperationsTests(unittest.TestCase):
         self.passphrase = "vault-operations-passphrase-2026!"
 
     def tearDown(self) -> None:
+        VaultStateStore(self.state_dir).unprotect_all_backups()
         self._tmp.cleanup()
 
     def _pair(self, target: Path, base_ts: float = 1_700_001_000.0):
@@ -233,6 +234,7 @@ class VaultOperationsTests(unittest.TestCase):
         container = Path(lock_res["container_path"])
 
         # Simulate complete Windows OS profile / DPAPI wipe
+        VaultStateStore(self.state_dir).unprotect_all_backups()
         shutil.rmtree(self.state_dir)
         fresh_engine = VaultEngine(state_root=self.state_dir)
 

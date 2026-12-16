@@ -112,9 +112,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_restore = sub.add_parser(
         "restore-backup",
-        help="Restore a deleted locked file or folder from %%LOCALAPPDATA%% shadow backup.",
+        help="Restore deleted files or full vault from %%LOCALAPPDATA%% 15-day backup.",
     )
-    p_restore.add_argument("vault_id", help="Vault ID of the deleted locked folder/file.")
+    p_restore.add_argument("vault_id", help="Vault ID of the deleted folder/file.")
+    p_restore.add_argument("--snapshot", default=None, help="Specific snapshot_id to restore.")
+    p_restore.add_argument(
+        "--files",
+        nargs="+",
+        default=None,
+        help="Optional relative file path(s) to restore selectively.",
+    )
     p_restore.add_argument("--dest", default=None, help="Destination directory for restored files.")
     p_restore.add_argument(
         "--keep-backup", action="store_true", help="Keep encrypted shadow backup after restore."
@@ -122,6 +129,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_restore.add_argument("--otp", default=None, help="6-digit TOTP code.")
     p_restore.add_argument(
         "--passphrase-stdin", action="store_true", help="Read passphrase from stdin."
+    )
+
+    p_backups = sub.add_parser("backups", help="List active 15-day encrypted backup snapshots.")
+    p_backups.add_argument("--vault-id", default=None, help="Optional filter by vault_id.")
+
+    p_deleted = sub.add_parser(
+        "deleted", help="Show deleted files recoverable from active 15-day backup snapshots."
+    )
+    p_deleted.add_argument("--vault-id", default=None, help="Optional filter by vault_id.")
+
+    sub.add_parser(
+        "prune-backups", help="Automatically remove backup snapshots past 15-day retention."
     )
 
     p_status = sub.add_parser("status", help="List paired vaults or inspect container header.")
@@ -222,10 +241,25 @@ def main(argv: list[str] | None = None) -> int:
                 args.vault_id,
                 passphrase=pw,
                 otp_code=otp,
+                snapshot_id=args.snapshot,
+                only_paths=args.files,
                 dest_dir=args.dest,
                 keep_backup=True if args.keep_backup else None,
             )
             print(json.dumps(res, indent=2))
+            return 0
+
+        if args.command == "backups":
+            print(json.dumps(engine.list_backups(vault_id=args.vault_id), indent=2))
+            return 0
+
+        if args.command == "deleted":
+            print(json.dumps(engine.list_deleted_files(vault_id=args.vault_id), indent=2))
+            return 0
+
+        if args.command == "prune-backups":
+            removed = engine.prune_backups()
+            print(json.dumps({"pruned_snapshot_ids": removed, "count": len(removed)}, indent=2))
             return 0
 
         if args.command == "status":

@@ -11,10 +11,22 @@ import json
 import os
 from pathlib import Path
 import shutil
+import time
 from typing import Any
 
-from .constants import BACKUPS_DIR_NAME, CONTAINER_EXT, SETTINGS_FILE_NAME, get_state_root
+from .constants import (
+    BACKUP_MANIFEST_NAME,
+    BACKUPS_DIR_NAME,
+    CATALOG_EXT,
+    CONTAINER_EXT,
+    DEFAULT_BACKUP_RETENTION_DAYS,
+    MAX_BACKUP_RETENTION_DAYS,
+    MIN_BACKUP_RETENTION_DAYS,
+    SETTINGS_FILE_NAME,
+    get_state_root,
+)
 from .exceptions import DpapiError
+from .fs_guard import protect_locked_path, unprotect_locked_path
 
 CRYPTPROTECT_UI_FORBIDDEN = 0x01
 
@@ -144,9 +156,41 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
                 pass
 
 
-def utc_now_iso() -> str:
-    """Return current UTC timestamp in ISO-8601 format."""
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+def utc_now_iso(timestamp: float | None = None) -> str:
+    """Return UTC timestamp in ISO-8601 format."""
+    dt = (
+        datetime.now(timezone.utc)
+        if timestamp is None
+        else datetime.fromtimestamp(float(timestamp), timezone.utc)
+    )
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _atomic_stream_copy(src: Path, dst: Path) -> tuple[str, int]:
+    """Stream-copy a file atomically using flush + fsync + os.replace; return (sha256, size_bytes)."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f".{dst.name}.{os.getpid()}.tmp")
+    hasher = hashlib.sha256()
+    total = 0
+    try:
+        with open(src, "rb") as src_f, open(tmp, "wb") as dst_f:
+            while True:
+                chunk = src_f.read(1024 * 1024)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+                dst_f.write(chunk)
+                total += len(chunk)
+            dst_f.flush()
+            os.fsync(dst_f.fileno())
+        os.replace(tmp, dst)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+    return hasher.hexdigest(), total
 
 
 @dataclass
@@ -173,15 +217,20 @@ class VaultStateStore:
         self.root = get_state_root(state_root)
         self.vaults_dir = self.root / "vaults"
         self.backups_dir = self.root / BACKUPS_DIR_NAME
+        self.backup_manifest_path = self.backups_dir / BACKUP_MANIFEST_NAME
         self.index_path = self.root / "index.json"
         self.activity_path = self.root / "activity.json"
         self.settings_path = self.root / SETTINGS_FILE_NAME
 
-    def _vault_file(self, vault_id: str) -> Path:
+    @staticmethod
+    def _validate_vault_id(vault_id: str) -> str:
         safe_id = "".join(ch for ch in vault_id if ch.isalnum() or ch in ("-", "_"))
         if not safe_id or safe_id != vault_id:
             raise DpapiError(f"Invalid vault_id: {vault_id!r}")
-        return self.vaults_dir / f"{safe_id}.dpapi"
+        return safe_id
+
+    def _vault_file(self, vault_id: str) -> Path:
+        return self.vaults_dir / f"{self._validate_vault_id(vault_id)}.dpapi"
 
     def save_secret_state(self, state: VaultSecretState) -> None:
         """Seal and atomically persist secret vault state via Windows DPAPI."""
@@ -337,56 +386,341 @@ class VaultStateStore:
         raw = json.dumps(items[:100], indent=2).encode("utf-8")
         atomic_write_bytes(self.activity_path, raw)
 
+    def load_backup_manifest(self) -> dict[str, Any]:
+        """Load the non-secret snapshot backup manifest (contains zero file names)."""
+        if not self.backup_manifest_path.is_file():
+            return {"snapshots": {}}
+        try:
+            data = json.loads(self.backup_manifest_path.read_text(encoding="utf-8"))
+        except Exception:
+            return {"snapshots": {}}
+        if not isinstance(data, dict) or not isinstance(data.get("snapshots"), dict):
+            return {"snapshots": {}}
+        return data
+
+    def save_backup_manifest(self, manifest: dict[str, Any]) -> None:
+        """Atomically persist backup manifest JSON."""
+        raw = json.dumps(manifest, indent=2, sort_keys=True).encode("utf-8")
+        atomic_write_bytes(self.backup_manifest_path, raw)
+
+    def _vault_backup_dir(self, vault_id: str) -> Path:
+        return self.backups_dir / self._validate_vault_id(vault_id)
+
+    def _protect_snapshot_artifacts(
+        self, vault_dir: Path, snap_path: Path, catalog_path: Path
+    ) -> bool:
+        """Apply NTFS Deny-Delete on backup snapshot, its DPAPI catalog, and vault backup folder."""
+        res1 = protect_locked_path(snap_path, folder_path=vault_dir)
+        res2 = protect_locked_path(catalog_path)
+        return bool(res1.get("applied", False) or res2.get("applied", False))
+
+    def _unprotect_snapshot_artifacts(
+        self,
+        snap_path: Path | None,
+        catalog_path: Path | None = None,
+        vault_dir: Path | None = None,
+    ) -> None:
+        """Clear NTFS Deny-Delete flags so authorized operations can write/prune snapshots."""
+        if vault_dir is not None and vault_dir.exists():
+            unprotect_locked_path(vault_dir / "__folder__", folder_path=vault_dir)
+        if snap_path is not None:
+            unprotect_locked_path(snap_path)
+        if catalog_path is not None:
+            unprotect_locked_path(catalog_path)
+
+    def _sync_vault_dir_protection(self, vault_id: str) -> None:
+        """Keep per-vault backup folder protected iff any protected snapshot remains inside it."""
+        vault_dir = self._vault_backup_dir(vault_id)
+        if not vault_dir.exists():
+            return
+        manifest = self.load_backup_manifest()
+        remaining = [
+            rec
+            for rec in manifest.get("snapshots", {}).values()
+            if rec.get("vault_id") == vault_id and rec.get("protected")
+        ]
+        if remaining:
+            first_snap = Path(remaining[0]["backup_path"])
+            protect_locked_path(first_snap, folder_path=vault_dir)
+
+    def unprotect_all_backups(self) -> None:
+        """Remove NTFS Delete-Guard from backup snapshots and directories (used in test teardown)."""
+        if not self.backups_dir.exists():
+            return
+        for vault_dir in list(self.backups_dir.iterdir()):
+            if vault_dir.is_dir():
+                for child in list(vault_dir.iterdir()):
+                    if child.is_file():
+                        unprotect_locked_path(child)
+                unprotect_locked_path(vault_dir / "__folder__", folder_path=vault_dir)
+            elif vault_dir.is_file():
+                unprotect_locked_path(vault_dir)
+
     def get_backup_path(self, vault_id: str) -> Path:
-        """Return the out-of-folder shadow backup container path for vault_id."""
-        safe_id = "".join(ch for ch in vault_id if ch.isalnum() or ch in ("-", "_"))
-        if not safe_id or safe_id != vault_id:
-            raise DpapiError(f"Invalid vault_id: {vault_id!r}")
+        """Return latest active snapshot path for vault_id, falling back to legacy path."""
+        safe_id = self._validate_vault_id(vault_id)
+        snaps = self.list_snapshots(safe_id)
+        for snap in snaps:
+            bp = Path(snap.get("backup_path", ""))
+            if bp.is_file():
+                return bp
         return self.backups_dir / f"{safe_id}{CONTAINER_EXT}"
 
-    def save_shadow_backup(self, vault_id: str, container_path: Path) -> tuple[Path, str]:
-        """Atomically stream-copy encrypted container to %LOCALAPPDATA% backups dir."""
-        dst = self.get_backup_path(vault_id)
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        tmp = dst.with_name(f".{dst.name}.{os.getpid()}.tmp")
-        hasher = hashlib.sha256()
+    def save_snapshot_backup(
+        self,
+        vault_id: str,
+        container_path: Path,
+        *,
+        file_catalog: list[dict[str, Any]] | None = None,
+        label: str = "",
+        target_path: str = "",
+        mode: str = "folder",
+        entry_count: int = 0,
+        retention_days: int = DEFAULT_BACKUP_RETENTION_DAYS,
+        protect: bool = True,
+        secondary_dir: str = "",
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Save a timestamped encrypted backup snapshot + DPAPI-sealed file catalog with TTL."""
+        safe_id = self._validate_vault_id(vault_id)
+        ts = time.time() if now is None else float(now)
+        ttl_days = max(MIN_BACKUP_RETENTION_DAYS, min(MAX_BACKUP_RETENTION_DAYS, int(retention_days)))
+        expires_epoch = ts + ttl_days * 86400.0
+
+        vault_dir = self._vault_backup_dir(safe_id)
+        vault_dir.mkdir(parents=True, exist_ok=True)
+        # Clear folder Deny (DC) temporarily so atomic temp write + os.replace succeeds cleanly
+        unprotect_locked_path(vault_dir / "__folder__", folder_path=vault_dir)
+
+        tmp_probe = self.backups_dir / f".probe_{safe_id}_{os.getpid()}.tmp"
+        sha256_hex, size_bytes = _atomic_stream_copy(container_path, tmp_probe)
+
+        ts_compact = datetime.fromtimestamp(ts, timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        manifest = self.load_backup_manifest()
+        existing_snaps = manifest.setdefault("snapshots", {})
+        base_snap_id = f"{safe_id}__{ts_compact}_{sha256_hex[:8]}"
+        snap_id = base_snap_id
+        suffix = 2
+        while snap_id in existing_snaps:
+            snap_id = f"{base_snap_id}_{suffix}"
+            suffix += 1
+
+        file_stem = snap_id.split("__", 1)[1]
+        snap_path = vault_dir / f"{file_stem}{CONTAINER_EXT}"
+        catalog_path = vault_dir / f"{file_stem}{CATALOG_EXT}"
+
         try:
-            with open(container_path, "rb") as src_f, open(tmp, "wb") as dst_f:
-                while True:
-                    chunk = src_f.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    hasher.update(chunk)
-                    dst_f.write(chunk)
-                dst_f.flush()
-                os.fsync(dst_f.fileno())
-            os.replace(tmp, dst)
+            os.replace(tmp_probe, snap_path)
         finally:
-            if tmp.exists():
+            if tmp_probe.exists():
                 try:
-                    tmp.unlink()
+                    tmp_probe.unlink()
                 except OSError:
                     pass
-        return dst, hasher.hexdigest()
 
-    def remove_shadow_backup(self, vault_id: str) -> None:
-        """Delete shadow backup container when a vault is cleanly unlocked."""
+        catalog_payload = json.dumps(file_catalog or [], separators=(",", ":")).encode("utf-8")
+        cat_buf = bytearray(catalog_payload)
         try:
-            bp = self.get_backup_path(vault_id)
-        except DpapiError:
-            return
-        if bp.is_file():
+            if os.name == "nt":
+                sealed_catalog = dpapi_protect(cat_buf, description=f"SecureLocker Catalog {safe_id}")
+            else:
+                sealed_catalog = bytes(cat_buf)
+            atomic_write_bytes(catalog_path, sealed_catalog)
+        finally:
+            for idx in range(len(cat_buf)):
+                cat_buf[idx] = 0
+
+        mirror_path_str = ""
+        clean_mirror = (secondary_dir or "").strip()
+        if clean_mirror:
+            mirror_root = Path(clean_mirror) / safe_id
+            mirror_dst = mirror_root / snap_path.name
+            unprotect_locked_path(mirror_root / "__folder__", folder_path=mirror_root)
+            _atomic_stream_copy(snap_path, mirror_dst)
+            if protect:
+                protect_locked_path(mirror_dst, folder_path=mirror_root)
+            mirror_path_str = str(mirror_dst)
+
+        guard_applied = False
+        if protect:
+            guard_applied = self._protect_snapshot_artifacts(vault_dir, snap_path, catalog_path)
+        else:
+            self._sync_vault_dir_protection(safe_id)
+
+        record = {
+            "snapshot_id": snap_id,
+            "vault_id": safe_id,
+            "label": label or safe_id,
+            "target_path": target_path,
+            "mode": mode,
+            "entry_count": int(entry_count),
+            "size_bytes": int(size_bytes),
+            "sha256": sha256_hex,
+            "created_utc": utc_now_iso(ts),
+            "created_epoch": ts,
+            "expires_utc": utc_now_iso(expires_epoch),
+            "expires_epoch": expires_epoch,
+            "retention_days": ttl_days,
+            "backup_path": str(snap_path),
+            "catalog_path": str(catalog_path),
+            "mirror_path": mirror_path_str,
+            "protected": guard_applied,
+        }
+        existing_snaps[snap_id] = record
+        self.save_backup_manifest(manifest)
+        return dict(record)
+
+    def load_snapshot_catalog(self, snapshot_id: str) -> list[dict[str, Any]]:
+        """Decrypt the DPAPI-protected file catalog for snapshot_id in memory."""
+        manifest = self.load_backup_manifest()
+        rec = manifest.get("snapshots", {}).get(snapshot_id)
+        if not rec:
+            return []
+        cat_path = Path(rec.get("catalog_path", ""))
+        if not cat_path.is_file():
+            return []
+        raw = cat_path.read_bytes()
+        if os.name == "nt":
+            pt_buf = dpapi_unprotect(raw)
+        else:
+            pt_buf = bytearray(raw)
+        try:
+            data = json.loads(bytes(pt_buf).decode("utf-8"))
+        finally:
+            for idx in range(len(pt_buf)):
+                pt_buf[idx] = 0
+        return data if isinstance(data, list) else []
+
+    def list_snapshots(
+        self, vault_id: str | None = None, *, now: float | None = None
+    ) -> list[dict[str, Any]]:
+        """Return backup snapshots newest-first with live days_remaining & presence flags."""
+        ts = time.time() if now is None else float(now)
+        manifest = self.load_backup_manifest()
+        items: list[dict[str, Any]] = []
+        for snap_id, rec in manifest.get("snapshots", {}).items():
+            if vault_id is not None and rec.get("vault_id") != vault_id:
+                continue
+            item = dict(rec)
+            exp = float(item.get("expires_epoch", 0.0))
+            secs_left = max(0.0, exp - ts)
+            item["days_remaining"] = int((secs_left + 86399) // 86400) if secs_left > 0 else 0
+            item["expired"] = ts >= exp
+            bp = item.get("backup_path", "")
+            mp = item.get("mirror_path", "")
+            item["file_exists"] = bool(bp and Path(bp).is_file())
+            item["mirror_exists"] = bool(mp and Path(mp).is_file())
+            items.append(item)
+        items.sort(key=lambda r: float(r.get("created_epoch", 0.0)), reverse=True)
+        return items
+
+    def _delete_snapshot_record(self, rec: dict[str, Any]) -> None:
+        """Unprotect and remove on-disk snapshot, DPAPI catalog, and optional mirror copy."""
+        vault_id = str(rec.get("vault_id", ""))
+        vault_dir = self._vault_backup_dir(vault_id) if vault_id else None
+        bp = Path(rec["backup_path"]) if rec.get("backup_path") else None
+        cp = Path(rec["catalog_path"]) if rec.get("catalog_path") else None
+        self._unprotect_snapshot_artifacts(bp, cp, vault_dir)
+        for path_obj in (bp, cp):
+            if path_obj is not None and path_obj.is_file():
+                try:
+                    path_obj.unlink()
+                except OSError:
+                    pass
+        mp_str = rec.get("mirror_path", "")
+        if mp_str:
+            mp = Path(mp_str)
+            self._unprotect_snapshot_artifacts(mp, None, mp.parent)
+            if mp.is_file():
+                try:
+                    mp.unlink()
+                except OSError:
+                    pass
             try:
-                bp.unlink()
+                if mp.parent.is_dir() and not any(mp.parent.iterdir()):
+                    mp.parent.rmdir()
             except OSError:
                 pass
+        if vault_dir is not None and vault_dir.is_dir():
+            try:
+                if not any(vault_dir.iterdir()):
+                    vault_dir.rmdir()
+            except OSError:
+                pass
+
+    def prune_expired_backups(self, now: float | None = None) -> list[str]:
+        """Automatically unprotect and delete snapshots whose 15-day retention has expired."""
+        ts = time.time() if now is None else float(now)
+        manifest = self.load_backup_manifest()
+        snaps = manifest.get("snapshots", {})
+        expired_ids = [
+            sid for sid, rec in snaps.items() if ts >= float(rec.get("expires_epoch", 0.0))
+        ]
+        if not expired_ids:
+            return []
+        affected_vaults: set[str] = set()
+        for sid in expired_ids:
+            rec = snaps.pop(sid)
+            if rec.get("vault_id"):
+                affected_vaults.add(str(rec["vault_id"]))
+            self._delete_snapshot_record(rec)
+        self.save_backup_manifest(manifest)
+        for vid in affected_vaults:
+            self._sync_vault_dir_protection(vid)
+        return expired_ids
+
+    def purge_snapshot(self, snapshot_id: str) -> bool:
+        """Delete one snapshot and its DPAPI catalog (caller must enforce 2FA first)."""
+        manifest = self.load_backup_manifest()
+        snaps = manifest.get("snapshots", {})
+        rec = snaps.pop(snapshot_id, None)
+        if rec is None:
+            return False
+        self._delete_snapshot_record(rec)
+        self.save_backup_manifest(manifest)
+        if rec.get("vault_id"):
+            self._sync_vault_dir_protection(str(rec["vault_id"]))
+        return True
+
+    def save_shadow_backup(self, vault_id: str, container_path: Path) -> tuple[Path, str]:
+        """Legacy helper: atomically stream-copy container to %LOCALAPPDATA% backups dir."""
+        safe_id = self._validate_vault_id(vault_id)
+        dst = self.backups_dir / f"{safe_id}{CONTAINER_EXT}"
+        unprotect_locked_path(dst)
+        sha_hex, _ = _atomic_stream_copy(container_path, dst)
+        return dst, sha_hex
+
+    def remove_shadow_backup(self, vault_id: str) -> None:
+        """Delete all stored backup snapshots & legacy backup for vault_id when retention is off."""
+        try:
+            safe_id = self._validate_vault_id(vault_id)
+        except DpapiError:
+            return
+        legacy = self.backups_dir / f"{safe_id}{CONTAINER_EXT}"
+        if legacy.is_file():
+            unprotect_locked_path(legacy)
+            try:
+                legacy.unlink()
+            except OSError:
+                pass
+        manifest = self.load_backup_manifest()
+        snaps = manifest.get("snapshots", {})
+        matching = [sid for sid, rec in snaps.items() if rec.get("vault_id") == safe_id]
+        for sid in matching:
+            rec = snaps.pop(sid)
+            self._delete_snapshot_record(rec)
+        if matching:
+            self.save_backup_manifest(manifest)
 
     def load_settings(self) -> dict[str, Any]:
         """Load persistent non-secret UI/protection settings."""
         defaults = {
             "enable_delete_guard": True,
             "enable_shadow_backup": True,
-            "keep_backup_after_unlock": False,
+            "keep_backup_after_unlock": True,
+            "backup_retention_days": DEFAULT_BACKUP_RETENTION_DAYS,
+            "protect_backup_snapshots": True,
+            "secondary_backup_dir": "",
         }
         if not self.settings_path.is_file():
             return defaults

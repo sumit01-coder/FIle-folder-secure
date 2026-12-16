@@ -34,6 +34,7 @@ class DeleteProtectionAndBackupTests(unittest.TestCase):
         self._guarded_paths: list[tuple[Path, Path | None]] = []
 
     def tearDown(self) -> None:
+        self.engine.store.unprotect_all_backups()
         for c_path, f_path in self._guarded_paths:
             unprotect_locked_path(c_path, folder_path=f_path)
         self._tmp.cleanup()
@@ -101,7 +102,7 @@ class DeleteProtectionAndBackupTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             os.remove(container)
 
-        # Valid unlock removes Delete-Guard, restores files, and cleans up shadow backup
+        # Valid unlock removes Delete-Guard and restores files while preserving 15-day backup snapshot
         t_ok = base_ts + 60
         otp_ok = current_totp_code(pending.totp_secret_b32, timestamp=t_ok)
         self.engine.unlock(container, passphrase=self.passphrase, otp_code=otp_ok, now=t_ok)
@@ -109,7 +110,7 @@ class DeleteProtectionAndBackupTests(unittest.TestCase):
         self.assertTrue(doc.is_file())
         self.assertEqual(_sha256_file(doc), expected_sha)
         self.assertFalse(container.exists())
-        self.assertFalse(Path(lock_res["backup_path"]).exists())
+        self.assertTrue(Path(lock_res["backup_path"]).is_file())
 
     def test_deleted_folder_restored_from_shadow_backup(self) -> None:
         folder = self.root / "wiped_folder"

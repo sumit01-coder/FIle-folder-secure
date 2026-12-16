@@ -19,6 +19,8 @@ from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
     QFileDialog,
     QFrame,
     QGraphicsDropShadowEffect,
@@ -33,6 +35,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QSpinBox,
     QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
@@ -40,7 +43,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .constants import APP_NAME, CONTAINER_EXT, MIN_PASSPHRASE_LEN, TOTP_PERIOD
+from .constants import (
+    APP_NAME,
+    CONTAINER_EXT,
+    DEFAULT_BACKUP_RETENTION_DAYS,
+    MAX_BACKUP_RETENTION_DAYS,
+    MIN_BACKUP_RETENTION_DAYS,
+    MIN_PASSPHRASE_LEN,
+    TOTP_PERIOD,
+)
 from .crypto_core import assess_passphrase_strength, totp_seconds_remaining
 from .icons import render_svg_icon, render_svg_pixmap
 from .qr_pure import generate_qr_matrix
@@ -308,6 +319,8 @@ class SecureLockerWindow(QMainWindow):
         self._pending_pairing: PendingPairing | None = None
         self._pending_recovery: PendingRecovery | None = None
         self._vault_entries: list[dict[str, Any]] = []
+        self._deleted_entries: list[dict[str, Any]] = []
+        self._snapshot_entries: list[dict[str, Any]] = []
         self._vault_map: dict[str, str] = {}
         self._thread: QThread | None = None
         self._worker: _Worker | None = None
@@ -525,6 +538,7 @@ class SecureLockerWindow(QMainWindow):
 
         _add_nav("workspace", "Workspace")
         _add_nav("vaults", "Vaults", with_badge=True)
+        _add_nav("backups", "Deleted (15d)", with_badge=True)
         _add_nav("recent", "Recent", with_badge=True)
         _add_nav("favorites", "Favorites", with_badge=True)
         _add_nav("recovery", "Recovery")
@@ -574,6 +588,7 @@ class SecureLockerWindow(QMainWindow):
         c_lay.addWidget(self.center_stack)
 
         self.page_vaults = self._build_vault_table_page()
+        self.page_backups = self._build_backups_page()
         self.page_pair = self._build_pair_page()
         self.page_recover = self._build_recover_page()
         self.page_activity = self._build_activity_page()
@@ -582,6 +597,7 @@ class SecureLockerWindow(QMainWindow):
 
         for page in (
             self.page_vaults,
+            self.page_backups,
             self.page_pair,
             self.page_recover,
             self.page_activity,
@@ -645,8 +661,10 @@ class SecureLockerWindow(QMainWindow):
         filt.addWidget(search_box, 1)
 
         self.filter_combo = QComboBox()
-        self.filter_combo.addItems(["All items", "Locked", "Unlocked", "Files", "Folders"])
-        self.filter_combo.setMinimumWidth(115)
+        self.filter_combo.addItems(
+            ["All items", "Locked", "Unlocked", "Files", "Folders", "Deleted / Recoverable"]
+        )
+        self.filter_combo.setMinimumWidth(145)
         self.filter_combo.currentTextChanged.connect(lambda _t: self._populate_table())
         filt.addWidget(self.filter_combo)
         lay.addLayout(filt)
@@ -770,6 +788,102 @@ class SecureLockerWindow(QMainWindow):
         lay.addWidget(self.empty_frame, 1)
         self.empty_frame.hide()
 
+        return page
+
+    def _build_backups_page(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(10)
+
+        hdr = QHBoxLayout()
+        t_col = QVBoxLayout()
+        t_col.setSpacing(1)
+        t = QLabel("Deleted Files & 15-Day Encrypted Backups")
+        t.setObjectName("SectionHeading")
+        sub = QLabel(
+            "See exact files deleted on disk or between locks, and restore 100% with Passphrase + 2FA."
+        )
+        sub.setObjectName("MutedLabel")
+        t_col.addWidget(t)
+        t_col.addWidget(sub)
+        hdr.addLayout(t_col, 1)
+
+        self.btn_refresh_backups = QPushButton("Scan Deleted")
+        self.btn_refresh_backups.setObjectName("SmallPillBtn")
+        self.btn_refresh_backups.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_refresh_backups.clicked.connect(self._refresh_vaults)
+        hdr.addWidget(self.btn_refresh_backups)
+
+        self.btn_restore_selected = QPushButton("Restore Selected")
+        self.btn_restore_selected.setObjectName("PrimaryBtn")
+        self.btn_restore_selected.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_restore_selected.clicked.connect(self._on_restore_selected_deleted)
+        hdr.addWidget(self.btn_restore_selected)
+        lay.addLayout(hdr)
+
+        bar = QHBoxLayout()
+        bar.setSpacing(8)
+        self.btn_tab_deleted = QPushButton("Deleted Files (0)")
+        self.btn_tab_deleted.setObjectName("PrimaryBtn")
+        self.btn_tab_deleted.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_tab_deleted.clicked.connect(lambda: self._switch_backup_tab(0))
+
+        self.btn_tab_snapshots = QPushButton("15-Day Snapshots (0)")
+        self.btn_tab_snapshots.setObjectName("SecondaryBtn")
+        self.btn_tab_snapshots.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_tab_snapshots.clicked.connect(lambda: self._switch_backup_tab(1))
+
+        self.backup_search_edit = QLineEdit()
+        self.backup_search_edit.setPlaceholderText("Filter deleted files or vault name...")
+        self.backup_search_edit.textChanged.connect(lambda _t: self._populate_backups_views())
+
+        bar.addWidget(self.btn_tab_deleted)
+        bar.addWidget(self.btn_tab_snapshots)
+        bar.addWidget(self.backup_search_edit, 1)
+        lay.addLayout(bar)
+
+        self.backup_stack = QStackedWidget()
+
+        # Tab 0: Deleted Files Table
+        self.deleted_table = QTableWidget(0, 6)
+        self.deleted_table.setHorizontalHeaderLabels(
+            ["File / Folder Path", "Vault", "Size", "Deletion Reason", "TTL", "Restore"]
+        )
+        self.deleted_table.verticalHeader().setVisible(False)
+        self.deleted_table.setShowGrid(False)
+        self.deleted_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.deleted_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        dhh = self.deleted_table.horizontalHeader()
+        dhh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        dhh.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        dhh.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        dhh.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        dhh.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        dhh.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
+        self.deleted_table.setColumnWidth(5, 84)
+        self.backup_stack.addWidget(self.deleted_table)
+
+        # Tab 1: 15-Day Snapshots Table
+        self.snapshots_table = QTableWidget(0, 6)
+        self.snapshots_table.setHorizontalHeaderLabels(
+            ["Vault", "Snapshot UTC", "Size", "Mirror", "15d Left", "Actions"]
+        )
+        self.snapshots_table.verticalHeader().setVisible(False)
+        self.snapshots_table.setShowGrid(False)
+        self.snapshots_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.snapshots_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        shh = self.snapshots_table.horizontalHeader()
+        shh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        shh.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        shh.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        shh.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        shh.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        shh.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
+        self.snapshots_table.setColumnWidth(5, 148)
+        self.backup_stack.addWidget(self.snapshots_table)
+
+        lay.addWidget(self.backup_stack, 1)
         return page
 
     def _build_pair_page(self) -> QWidget:
@@ -1179,22 +1293,64 @@ class SecureLockerWindow(QMainWindow):
             "Enable Windows NTFS Delete-Guard (block folder & .vlslock deletion until unlocked)"
         )
         self.chk_delete_guard.setChecked(bool(settings.get("enable_delete_guard", True)))
-        self.chk_delete_guard.toggled.connect(self._save_protection_settings)
         lay.addWidget(self.chk_delete_guard)
 
         self.chk_shadow_backup = QCheckBox(
-            "Save encrypted shadow backup in %LOCALAPPDATA%\\SecureLocker\\backups"
+            "Save encrypted 15-day backup snapshots in %LOCALAPPDATA%\\SecureLocker\\backups"
         )
         self.chk_shadow_backup.setChecked(bool(settings.get("enable_shadow_backup", True)))
-        self.chk_shadow_backup.toggled.connect(self._save_protection_settings)
         lay.addWidget(self.chk_shadow_backup)
 
         self.chk_keep_backup = QCheckBox(
-            "Keep encrypted shadow backup even after clean unlock"
+            "Keep encrypted backups & deleted-file index after unlock (for 15-day recovery)"
         )
-        self.chk_keep_backup.setChecked(bool(settings.get("keep_backup_after_unlock", False)))
-        self.chk_keep_backup.toggled.connect(self._save_protection_settings)
+        self.chk_keep_backup.setChecked(bool(settings.get("keep_backup_after_unlock", True)))
         lay.addWidget(self.chk_keep_backup)
+
+        self.chk_protect_backups = QCheckBox(
+            "Protect 15-day backup snapshots with NTFS Delete-Guard (2FA required to purge early)"
+        )
+        self.chk_protect_backups.setChecked(bool(settings.get("protect_backup_snapshots", True)))
+        lay.addWidget(self.chk_protect_backups)
+
+        ret_row = QHBoxLayout()
+        ret_lbl = QLabel("Backup retention window:")
+        ret_lbl.setFixedWidth(180)
+        self.spin_retention_days = QSpinBox()
+        self.spin_retention_days.setRange(MIN_BACKUP_RETENTION_DAYS, MAX_BACKUP_RETENTION_DAYS)
+        self.spin_retention_days.setSuffix(" days")
+        self.spin_retention_days.setValue(
+            int(settings.get("backup_retention_days", DEFAULT_BACKUP_RETENTION_DAYS))
+        )
+        ret_row.addWidget(ret_lbl)
+        ret_row.addWidget(self.spin_retention_days)
+        ret_row.addStretch(1)
+        lay.addLayout(ret_row)
+
+        mir_row = QHBoxLayout()
+        mir_lbl = QLabel("Secondary mirror folder:")
+        mir_lbl.setFixedWidth(180)
+        self.mirror_dir_edit = QLineEdit(str(settings.get("secondary_backup_dir", "")))
+        self.mirror_dir_edit.setReadOnly(True)
+        self.mirror_dir_edit.setPlaceholderText("Optional second drive / USB folder mirror")
+        btn_mir_pick = QPushButton("Choose Folder")
+        btn_mir_pick.setObjectName("SecondaryBtn")
+        btn_mir_pick.clicked.connect(self._choose_mirror_dir)
+        btn_mir_clr = QPushButton("Clear")
+        btn_mir_clr.setObjectName("SmallPillBtn")
+        btn_mir_clr.clicked.connect(self._clear_mirror_dir)
+        mir_row.addWidget(mir_lbl)
+        mir_row.addWidget(self.mirror_dir_edit, 1)
+        mir_row.addWidget(btn_mir_pick)
+        mir_row.addWidget(btn_mir_clr)
+        lay.addLayout(mir_row)
+
+        # Connect persistence signals after all widgets exist
+        self.chk_delete_guard.toggled.connect(self._save_protection_settings)
+        self.chk_shadow_backup.toggled.connect(self._save_protection_settings)
+        self.chk_keep_backup.toggled.connect(self._save_protection_settings)
+        self.chk_protect_backups.toggled.connect(self._save_protection_settings)
+        self.spin_retention_days.valueChanged.connect(lambda _v: self._save_protection_settings())
 
         row = QHBoxLayout()
         b1 = QPushButton("Pin Desktop Shortcut")
@@ -1521,6 +1677,7 @@ class SecureLockerWindow(QMainWindow):
         icon_map = {
             "workspace": "workspace",
             "vaults": "lock",
+            "backups": "history",
             "recent": "clock",
             "favorites": "star",
             "recovery": "shield",
@@ -1567,6 +1724,9 @@ class SecureLockerWindow(QMainWindow):
             self.ws_title.setText(t)
             self.ws_sub.setText(s)
             self._populate_table()
+        elif key == "backups":
+            self._populate_backups_views()
+            self.center_stack.setCurrentWidget(self.page_backups)
         elif key == "recovery":
             self.center_stack.setCurrentWidget(self.page_recover)
             self._update_recovery_validation()
@@ -1585,6 +1745,8 @@ class SecureLockerWindow(QMainWindow):
 
     def _refresh_vaults(self, select_vault_id: str | None = None) -> None:
         self._vault_entries = self.engine.list_vaults()
+        self._snapshot_entries = self.engine.list_backups()
+        self._deleted_entries = self.engine.list_deleted_files()
         self._vault_map.clear()
 
         current_text = self.vault_combo.currentText()
@@ -1616,7 +1778,9 @@ class SecureLockerWindow(QMainWindow):
 
         total = len(self._vault_entries)
         favs = sum(1 for v in self._vault_entries if v.get("favorite"))
+        del_count = len(self._deleted_entries)
         self._nav_badges["vaults"].setText(str(total))
+        self._nav_badges["backups"].setText(str(del_count))
         self._nav_badges["recent"].setText(str(min(total, 10)))
         self._nav_badges["favorites"].setText(str(favs))
 
@@ -1651,6 +1815,7 @@ class SecureLockerWindow(QMainWindow):
             f"Verified: {_format_modified(latest_ver)}" if latest_ver else "Local DPAPI sealed"
         )
         self._populate_table()
+        self._populate_backups_views()
 
     def _populate_table(self) -> None:
         p = self.palette
@@ -1672,6 +1837,7 @@ class SecureLockerWindow(QMainWindow):
                 continue
             status = item.get("status", "paired")
             mode = item.get("mode", "")
+            del_cnt = int(item.get("deleted_file_count", 0))
             if filt == "Locked" and status != "locked":
                 continue
             if filt == "Unlocked" and status != "unlocked":
@@ -1679,6 +1845,10 @@ class SecureLockerWindow(QMainWindow):
             if filt == "Files" and mode != "file":
                 continue
             if filt == "Folders" and mode != "folder":
+                continue
+            if filt == "Deleted / Recoverable" and del_cnt == 0 and not (
+                status == "locked" and not item.get("container_exists") and item.get("backup_exists")
+            ):
                 continue
             filtered.append(item)
 
@@ -1755,6 +1925,7 @@ class SecureLockerWindow(QMainWindow):
             b_icon = QLabel()
             container_ok = bool(item.get("container_exists"))
             backup_ok = bool(item.get("backup_exists"))
+            del_cnt = int(item.get("deleted_file_count", 0))
             if not dpapi_ok:
                 badge.setStyleSheet(
                     f"background-color: {p.amber_pill_bg}; border-radius: 10px;"
@@ -1762,6 +1933,13 @@ class SecureLockerWindow(QMainWindow):
                 b_txt = QLabel("Recover")
                 b_txt.setStyleSheet(f"color: {p.amber_pill_fg}; font-size: 11px; font-weight: 600;")
                 b_icon.setPixmap(render_svg_pixmap("shield", 12, p.amber_pill_fg))
+            elif del_cnt > 0:
+                badge.setStyleSheet(
+                    f"background-color: {p.amber_pill_bg}; border-radius: 10px;"
+                )
+                b_txt = QLabel(f"Deleted ({del_cnt})")
+                b_txt.setStyleSheet(f"color: {p.amber_pill_fg}; font-size: 11px; font-weight: 600;")
+                b_icon.setPixmap(render_svg_pixmap("history", 12, p.amber_pill_fg))
             elif status == "locked" and not container_ok and backup_ok:
                 badge.setStyleSheet(
                     f"background-color: {p.amber_pill_bg}; border-radius: 10px;"
@@ -1822,6 +2000,11 @@ class SecureLockerWindow(QMainWindow):
         vid = entry["vault_id"]
         menu = QMenu(self)
         act_load = menu.addAction("Load into action panel")
+        act_deleted = None
+        if int(entry.get("deleted_file_count", 0)) > 0 or entry.get("backup_exists"):
+            act_deleted = menu.addAction(
+                f"View Deleted Files & Backups ({int(entry.get('deleted_file_count', 0))})"
+            )
         act_restore = None
         if entry.get("backup_exists") and entry.get("backup_path"):
             act_restore = menu.addAction("Restore from Shadow Backup")
@@ -1837,6 +2020,10 @@ class SecureLockerWindow(QMainWindow):
                 self.set_target_path(cand)
             elif entry.get("backup_exists") and entry.get("backup_path"):
                 self.set_target_path(entry["backup_path"])
+        elif act_deleted is not None and chosen == act_deleted:
+            self.backup_search_edit.setText(entry.get("label") or vid)
+            self._switch_backup_tab(0)
+            self._navigate("backups")
         elif act_restore is not None and chosen == act_restore:
             self._select_vault_in_combo(vid)
             self.set_target_path(entry["backup_path"])
@@ -2112,15 +2299,286 @@ class SecureLockerWindow(QMainWindow):
     def _selected_vault_id(self) -> str | None:
         return self._vault_map.get(self.vault_combo.currentText())
 
+    def _switch_backup_tab(self, index: int) -> None:
+        self.backup_stack.setCurrentIndex(index)
+        self.btn_tab_deleted.setObjectName("PrimaryBtn" if index == 0 else "SecondaryBtn")
+        self.btn_tab_snapshots.setObjectName("PrimaryBtn" if index == 1 else "SecondaryBtn")
+        self.btn_restore_selected.setVisible(index == 0)
+        for b in (self.btn_tab_deleted, self.btn_tab_snapshots):
+            b.style().unpolish(b)
+            b.style().polish(b)
+
+    def _populate_backups_views(self) -> None:
+        if not hasattr(self, "deleted_table"):
+            return
+        p = self.palette
+        q = self.backup_search_edit.text().strip().lower()
+
+        del_rows = [
+            d
+            for d in self._deleted_entries
+            if not q
+            or q in str(d.get("rel_path", "")).lower()
+            or q in str(d.get("label", "")).lower()
+            or q in str(d.get("vault_id", "")).lower()
+        ]
+        snap_rows = [
+            s
+            for s in self._snapshot_entries
+            if not q
+            or q in str(s.get("label", "")).lower()
+            or q in str(s.get("vault_id", "")).lower()
+        ]
+
+        self.btn_tab_deleted.setText(f"Deleted Files ({len(del_rows)})")
+        self.btn_tab_snapshots.setText(f"15-Day Snapshots ({len(snap_rows)})")
+
+        # Populate Deleted Files Table
+        self.deleted_table.setRowCount(0)
+        self.deleted_table.setRowCount(len(del_rows))
+        for idx, d in enumerate(del_rows):
+            self.deleted_table.setRowHeight(idx, 40)
+            path_item = QTableWidgetItem(str(d.get("rel_path", "")))
+            path_item.setFlags(path_item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            path_item.setCheckState(Qt.CheckState.Unchecked)
+            path_item.setToolTip(str(d.get("original_path", "")))
+            path_item.setData(Qt.ItemDataRole.UserRole, d)
+            self.deleted_table.setItem(idx, 0, path_item)
+            self.deleted_table.setItem(idx, 1, QTableWidgetItem(str(d.get("label", d["vault_id"]))))
+            self.deleted_table.setItem(
+                idx, 2, QTableWidgetItem(_format_bytes(int(d.get("size_bytes", 0))))
+            )
+            reason_item = QTableWidgetItem(str(d.get("reason", "Deleted")))
+            reason_item.setForeground(QColor(p.amber_pill_fg))
+            self.deleted_table.setItem(idx, 3, reason_item)
+            days_left = int(d.get("days_remaining", 0))
+            ttl_item = QTableWidgetItem(f"{days_left}d left")
+            ttl_item.setForeground(QColor(p.green_pill_fg if days_left > 3 else p.amber_pill_fg))
+            self.deleted_table.setItem(idx, 4, ttl_item)
+
+            btn_rest = QPushButton("Restore")
+            btn_rest.setObjectName("SmallPillBtn")
+            btn_rest.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_rest.clicked.connect(lambda _chk=False, entry=d: self._on_restore_deleted_entry(entry))
+            self.deleted_table.setCellWidget(idx, 5, btn_rest)
+
+        # Populate 15-Day Snapshots Table
+        self.snapshots_table.setRowCount(0)
+        self.snapshots_table.setRowCount(len(snap_rows))
+        for idx, s in enumerate(snap_rows):
+            self.snapshots_table.setRowHeight(idx, 40)
+            lbl = f"{s.get('label', s['vault_id'])} ({s.get('entry_count', 0)} items)"
+            v_item = QTableWidgetItem(lbl)
+            v_item.setToolTip(str(s.get("backup_path", "")))
+            v_item.setData(Qt.ItemDataRole.UserRole, s)
+            self.snapshots_table.setItem(idx, 0, v_item)
+            self.snapshots_table.setItem(
+                idx, 1, QTableWidgetItem(_format_modified(str(s.get("created_utc", ""))))
+            )
+            self.snapshots_table.setItem(
+                idx, 2, QTableWidgetItem(_format_bytes(int(s.get("size_bytes", 0))))
+            )
+            mir_txt = "Mirrored" if s.get("mirror_exists") else ("Off" if not s.get("mirror_path") else "Missing")
+            self.snapshots_table.setItem(idx, 3, QTableWidgetItem(mir_txt))
+            days_left = int(s.get("days_remaining", 0))
+            self.snapshots_table.setItem(idx, 4, QTableWidgetItem(f"{days_left}d left"))
+
+            act_w = QWidget()
+            al = QHBoxLayout(act_w)
+            al.setContentsMargins(2, 2, 2, 2)
+            al.setSpacing(4)
+            btn_all = QPushButton("Restore")
+            btn_all.setObjectName("SmallPillBtn")
+            btn_all.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_all.clicked.connect(lambda _chk=False, rec=s: self._on_restore_snapshot(rec))
+            btn_purge = QPushButton("Purge")
+            btn_purge.setObjectName("SmallPillBtn")
+            btn_purge.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_purge.clicked.connect(lambda _chk=False, rec=s: self._on_purge_snapshot(rec))
+            al.addWidget(btn_all)
+            al.addWidget(btn_purge)
+            self.snapshots_table.setCellWidget(idx, 5, act_w)
+
+    def _prompt_auth_dialog(self, title: str, prompt_text: str) -> tuple[str, str] | None:
+        dlg = QDialog(self)
+        dlg.setWindowTitle(title)
+        dlg.setMinimumWidth(380)
+        lay = QVBoxLayout(dlg)
+        lay.setSpacing(10)
+
+        lbl = QLabel(prompt_text)
+        lbl.setWordWrap(True)
+        lay.addWidget(lbl)
+
+        pw_box = _PasswordBox("Master passphrase (min 12 chars)")
+        pw_box.apply_theme(self.palette)
+        pw_box.edit.setText(self.pass_box.edit.text())
+        otp_in = QLineEdit(self.otp_edit.text().strip())
+        otp_in.setPlaceholderText("6-digit Google Authenticator code")
+        otp_in.setMaxLength(6)
+        otp_in.setFont(QFont(FONT_MONO, 10))
+
+        lay.addWidget(QLabel("Master Passphrase"))
+        lay.addWidget(pw_box)
+        lay.addWidget(QLabel("2FA Code (6 digits)"))
+        lay.addWidget(otp_in)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        lay.addWidget(buttons)
+
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return None
+        return pw_box.edit.text(), otp_in.text().strip()
+
+    def _on_restore_deleted_entry(self, entry: dict[str, Any]) -> None:
+        creds = self._prompt_auth_dialog(
+            "Restore Deleted File",
+            f"Restore '{entry['rel_path']}' from encrypted 15-day backup snapshot "
+            f"({entry.get('days_remaining', 0)}d left)?",
+        )
+        if not creds:
+            return
+        pw, otp = creds
+        vid = str(entry["vault_id"])
+        snap_id = str(entry["snapshot_id"])
+        only = [str(entry["rel_path"])]
+
+        def _do():
+            return self.engine.restore_from_backup(
+                vid, passphrase=pw, otp_code=otp, snapshot_id=snap_id, only_paths=only
+            )
+
+        def _done(res: dict[str, Any]) -> None:
+            self._refresh_vaults(select_vault_id=vid)
+            self._refresh_activity()
+            self._set_footer(f"Restored '{entry['rel_path']}' to {res['restored_path']}.")
+            QMessageBox.information(
+                self,
+                APP_NAME,
+                f"Restored '{entry['rel_path']}' (100% verified)!\n\nDestination: {res['restored_path']}",
+            )
+
+        self._run_bg(_do, _done, f"Verifying 2FA & restoring {entry['rel_path']}...")
+
+    def _on_restore_selected_deleted(self) -> None:
+        grouped: dict[tuple[str, str], list[str]] = {}
+        for row in range(self.deleted_table.rowCount()):
+            item = self.deleted_table.item(row, 0)
+            if item and item.checkState() == Qt.CheckState.Checked:
+                entry = item.data(Qt.ItemDataRole.UserRole) or {}
+                key = (str(entry["vault_id"]), str(entry["snapshot_id"]))
+                grouped.setdefault(key, []).append(str(entry["rel_path"]))
+        if not grouped:
+            QMessageBox.information(
+                self, APP_NAME, "Check one or more deleted files above first, then click Restore Selected."
+            )
+            return
+        if len(grouped) > 1:
+            QMessageBox.information(
+                self,
+                APP_NAME,
+                "Please select deleted files belonging to one vault snapshot at a time.",
+            )
+            return
+        (vid, snap_id), paths = next(iter(grouped.items()))
+        creds = self._prompt_auth_dialog(
+            "Restore Selected Deleted Files",
+            f"Restore {len(paths)} selected file(s) from 15-day encrypted backup?",
+        )
+        if not creds:
+            return
+        pw, otp = creds
+
+        def _do():
+            return self.engine.restore_from_backup(
+                vid, passphrase=pw, otp_code=otp, snapshot_id=snap_id, only_paths=paths
+            )
+
+        def _done(res: dict[str, Any]) -> None:
+            self._refresh_vaults(select_vault_id=vid)
+            self._refresh_activity()
+            self._set_footer(f"Restored {len(paths)} deleted file(s) to {res['restored_path']}.")
+            QMessageBox.information(
+                self,
+                APP_NAME,
+                f"Restored {len(paths)} deleted file(s)!\n\nDestination: {res['restored_path']}",
+            )
+
+        self._run_bg(_do, _done, f"Restoring {len(paths)} deleted files...")
+
+    def _on_restore_snapshot(self, rec: dict[str, Any]) -> None:
+        creds = self._prompt_auth_dialog(
+            "Restore 100% of Snapshot",
+            f"Restore all {rec.get('entry_count', 0)} item(s) for '{rec.get('label', rec['vault_id'])}' "
+            f"from snapshot {rec['snapshot_id']}?",
+        )
+        if not creds:
+            return
+        pw, otp = creds
+        vid = str(rec["vault_id"])
+        snap_id = str(rec["snapshot_id"])
+
+        def _do():
+            return self.engine.restore_from_backup(
+                vid, passphrase=pw, otp_code=otp, snapshot_id=snap_id
+            )
+
+        def _done(res: dict[str, Any]) -> None:
+            self._refresh_vaults(select_vault_id=vid)
+            self._refresh_activity()
+            self._set_footer(f"100% restored to {res['restored_path']}.")
+            QMessageBox.information(
+                self, APP_NAME, f"Full vault restored (100% verified)!\n\nDestination: {res['restored_path']}"
+            )
+
+        self._run_bg(_do, _done, "Verifying 2FA, AES-256-GCM tags, and restoring snapshot...")
+
+    def _on_purge_snapshot(self, rec: dict[str, Any]) -> None:
+        creds = self._prompt_auth_dialog(
+            "Purge Protected 15-Day Snapshot",
+            f"Authenticate with Passphrase + 2FA to permanently purge protected snapshot "
+            f"{rec['snapshot_id']} before its 15-day expiry:",
+        )
+        if not creds:
+            return
+        pw, otp = creds
+
+        def _do():
+            return self.engine.purge_backup(str(rec["snapshot_id"]), passphrase=pw, otp_code=otp)
+
+        def _done(_res: dict[str, Any]) -> None:
+            self._refresh_vaults()
+            self._refresh_activity()
+            self._set_footer(f"Purged snapshot {rec['snapshot_id']}.")
+
+        self._run_bg(_do, _done, "Authenticating 2FA and removing NTFS Delete-Guard...")
+
     def _save_protection_settings(self) -> None:
         self.engine.store.save_settings(
             {
                 "enable_delete_guard": self.chk_delete_guard.isChecked(),
                 "enable_shadow_backup": self.chk_shadow_backup.isChecked(),
                 "keep_backup_after_unlock": self.chk_keep_backup.isChecked(),
+                "protect_backup_snapshots": self.chk_protect_backups.isChecked(),
+                "backup_retention_days": int(self.spin_retention_days.value()),
+                "secondary_backup_dir": self.mirror_dir_edit.text().strip(),
             }
         )
-        self._set_footer("Saved protection & backup settings.")
+        self._set_footer("Saved protection & 15-day backup settings.")
+
+    def _choose_mirror_dir(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "Select Secondary Mirror Folder")
+        if folder:
+            self.mirror_dir_edit.setText(folder)
+            self._save_protection_settings()
+
+    def _clear_mirror_dir(self) -> None:
+        self.mirror_dir_edit.clear()
+        self._save_protection_settings()
 
     def _use_shadow_backup_for_recovery(self) -> None:
         vid = self._selected_vault_id()
@@ -2130,7 +2588,7 @@ class SecureLockerWindow(QMainWindow):
                 self.rec_container_edit.setText(str(bp))
                 self._set_footer(f"Loaded shadow backup {bp.name} for recovery.")
                 return
-        backups = sorted(self.engine.store.backups_dir.glob(f"*{CONTAINER_EXT}"))
+        backups = sorted(self.engine.store.backups_dir.rglob(f"*{CONTAINER_EXT}"))
         if backups:
             self.rec_container_edit.setText(str(backups[0]))
             self._set_footer(f"Loaded shadow backup {backups[0].name} for recovery.")
@@ -2186,12 +2644,18 @@ class SecureLockerWindow(QMainWindow):
         keep = self.chk_keep_source.isChecked()
 
         c_path = Path(container).resolve()
-        is_shadow_backup = c_path.parent.resolve() == self.engine.store.backups_dir.resolve()
+        backups_root = self.engine.store.backups_dir.resolve()
+        is_shadow_backup = backups_root in c_path.parents
         vid = self._selected_vault_id()
 
         def _do():
             if is_shadow_backup:
-                target_vid = vid or c_path.stem
+                fallback_vid = (
+                    c_path.parent.name
+                    if c_path.parent.parent.resolve() == backups_root
+                    else c_path.stem
+                )
+                target_vid = vid or fallback_vid
                 return self.engine.restore_from_backup(
                     target_vid,
                     passphrase=pw,

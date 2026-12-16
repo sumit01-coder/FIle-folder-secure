@@ -65,7 +65,7 @@ Built with **PySide6 (`Qt 6`) + `QtSvg`** and custom HiDPI Lucide-style vector i
 | **Zero-Data-Loss Atomic Sealing** | Writes via `.tmp` + `flush` + `os.fsync` + `os.replace`, then performs **100% decrypt-and-hash self-verification** before deleting any plaintext (clearing Windows read-only attributes on `.git/objects/pack/*.idx`). |
 | **Tar-Slip & Link Immunity** | Blocks `../`, absolute/UNC/drive paths, Windows reserved device names (`CON`, `NUL`, `COM1`..`LPT9`), symlinks, hardlinks, and device nodes before writing a single byte on unlock. |
 | **Disaster Recovery (`recover`)** | One-time `256`-bit `SLK-REC-...` Emergency Recovery Key wraps `vault_pepper` inside the container header so a lost phone or wiped Windows profile can re-pair 2FA without losing files. |
-| **NTFS Delete-Guard & Shadow Backup** | Applies Windows NTFS `Deny (DE,DC)` + read-only ACLs (`icacls`) to block folder/vault deletion until valid unlock, and mirrors an encrypted shadow copy under `%LOCALAPPDATA%\SecureLocker\backups\` so deleted folders can be restored (`restore-backup`). |
+| **NTFS Delete-Guard & 15-Day Backups** | Applies Windows NTFS `Deny (DE,DC)` + read-only ACLs (`icacls`) to protect both `.vlslock` targets and timestamped 15-day encrypted backup snapshots under `%LOCALAPPDATA%\SecureLocker\backups\` (plus optional secondary mirror folder). Detects **exact deleted files** via DPAPI-sealed file catalogs so users can restore selected deleted files or 100% of a vault within 15 days (`deleted`, `backups`, `restore-backup`). |
 | **1-Click Windows Integration** | Syncs standalone runtime to `%LOCALAPPDATA%\SecureLocker\app\` (`sys.dont_write_bytecode = True`) and creates zero-console `pythonw.exe` `.lnk` shortcuts on Desktop, Start Menu, and inside locked folders. |
 
 ---
@@ -179,8 +179,12 @@ python -B locker.py unlock "D:\SensitiveDocs\vault.vlslock"
 # 5. Recover after lost phone / wiped Windows profile
 python -B locker.py recover "D:\SensitiveDocs\vault.vlslock"
 
-# 6. Restore a deleted locked folder/file from shadow backup
+# 6. List deleted recoverable files, active 15-day snapshots, or restore selected / full vault
+python -B locker.py deleted
+python -B locker.py backups
+python -B locker.py restore-backup <vault_id> --files "sub/photo.jpg" "notes.txt"
 python -B locker.py restore-backup <vault_id>
+python -B locker.py prune-backups
 
 # 7. Sync runtime to %LOCALAPPDATA%\SecureLocker\app and create Windows shortcuts
 python -B locker.py shortcut --desktop --start-menu
@@ -227,6 +231,7 @@ file-folder-locker-project/
     ├── test_crypto_and_dpapi.py  # DPAPI tamper, TOTP replay, lockout, bit-flip tests
     ├── test_vault_operations.py  # Folder/.git/read-only, .lockerignore, Tar-Slip, recovery
     ├── test_delete_protection.py # NTFS Delete-Guard ACL & Shadow Backup restore tests
+    ├── test_backup_retention.py  # 15-day retention, deleted-file diff, selective restore, mirror
     └── test_gui_and_shortcuts.py # PySide6 UI, QR matrix, .lnk shortcuts, CLI round-trip
 ```
 
@@ -234,7 +239,7 @@ file-folder-locker-project/
 
 ## ✅ Verification & CI/CD Guardrails
 
-Run the full adversarial security and UI test suite (`15` test cases):
+Run the full adversarial security and UI test suite (`22` test cases):
 
 ```powershell
 python -B -m unittest discover -s tests -p "test_*.py" -v
