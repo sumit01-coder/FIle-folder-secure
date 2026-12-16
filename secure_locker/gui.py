@@ -473,6 +473,7 @@ class SecureLockerWindow(QMainWindow):
         self._vault_map: dict[str, str] = {}
         self._thread: QThread | None = None
         self._worker: _Worker | None = None
+        self._bg_jobs: list[tuple[QThread, _Worker]] = []
         self._shadows: list[QGraphicsDropShadowEffect] = []
         self._force_exit = False
         self.tray_icon: QSystemTrayIcon | None = None
@@ -1829,9 +1830,10 @@ class SecureLockerWindow(QMainWindow):
         act_pair.triggered.connect(lambda: self._navigate("pair"))
         m_vault.addAction(act_pair)
 
-        act_verify = QAction("Verify Selected Container Integrity", self)
-        act_verify.triggered.connect(self._on_verify)
-        m_vault.addAction(act_verify)
+        self.act_menu_verify = QAction("Verify Selected Container Integrity", self)
+        self.act_menu_verify.setEnabled(False)
+        self.act_menu_verify.triggered.connect(self._on_verify)
+        m_vault.addAction(self.act_menu_verify)
 
         act_recover = QAction("Recover Vault (SLK-REC-...)...", self)
         act_recover.triggered.connect(lambda: self._navigate("recovery"))
@@ -2019,6 +2021,13 @@ class SecureLockerWindow(QMainWindow):
             return
         if hasattr(self, "_timer") and self._timer.isActive():
             self._timer.stop()
+        if self._thread is not None and self._thread.isRunning():
+            self._thread.quit()
+            self._thread.wait(1500)
+        for th, _wk in list(self._bg_jobs):
+            if th.isRunning():
+                th.quit()
+                th.wait(1500)
         if self.tray_icon is not None:
             self.tray_icon.hide()
         super().closeEvent(event)
@@ -2625,7 +2634,10 @@ class SecureLockerWindow(QMainWindow):
 
         self.btn_lock.setEnabled(not self._busy and is_plain and pw_ok)
         self.btn_unlock.setEnabled(not self._busy and is_container and pw_ok and otp_ok)
-        self.btn_verify.setEnabled(not self._busy and is_container and pw_ok and otp_ok)
+        can_verify = not self._busy and is_container and pw_ok and otp_ok
+        self.btn_verify.setEnabled(can_verify)
+        if hasattr(self, "act_menu_verify"):
+            self.act_menu_verify.setEnabled(can_verify)
 
     def _update_pair_validation(self) -> None:
         p1 = self.pair_pass1_box.edit.text()
@@ -2738,6 +2750,41 @@ class SecureLockerWindow(QMainWindow):
             self.footer_status.setStyleSheet("font-size: 11.5px; font-weight: 600; color: #DC2626;")
 
     # ---- Background Thread Execution ----
+
+    def _spawn_job(
+        self,
+        fn: Callable[[], Any],
+        on_ok: Callable[[Any], None],
+        on_err: Callable[[str], None] | None = None,
+    ) -> tuple[QThread, _Worker]:
+        """Run a callable on a retained QThread + _Worker so Python never GCs workers mid-flight."""
+        th = QThread(self)
+        wk = _Worker(fn)
+        job = (th, wk)
+        self._bg_jobs.append(job)
+        wk.moveToThread(th)
+        th.started.connect(wk.run)
+
+        def _cleanup_job() -> None:
+            if job in self._bg_jobs:
+                self._bg_jobs.remove(job)
+            wk.deleteLater()
+            th.deleteLater()
+
+        def _ok(res: Any) -> None:
+            th.quit()
+            on_ok(res)
+
+        def _fail(msg: str) -> None:
+            th.quit()
+            if on_err is not None:
+                on_err(msg)
+
+        wk.finished.connect(_ok)
+        wk.failed.connect(_fail)
+        th.finished.connect(_cleanup_job)
+        th.start()
+        return job
 
     def _run_bg(self, fn: Callable[[], Any], on_ok: Callable[[Any], None], busy_msg: str) -> None:
         if self._busy:
@@ -3176,6 +3223,13 @@ class SecureLockerWindow(QMainWindow):
         container = self._target_path
         pw = self.pass_box.edit.text()
         otp = self.otp_edit.text().strip()
+        if not container or not Path(container).is_file() or not container.endswith(CONTAINER_EXT):
+            self._push_notification(
+                "Select a Container",
+                "Open or drop a .vlslock container and enter Passphrase + 6-digit 2FA to verify.",
+                level="warn",
+            )
+            return
 
         def _do():
             return self.engine.verify(container, passphrase=pw, otp_code=otp)
@@ -3290,28 +3344,34 @@ class SecureLockerWindow(QMainWindow):
         self._run_bg(_do, _done, "Verifying new OTP and restoring DPAPI state...")
 
     def _on_pin_desktop(self) -> None:
-        try:
-            lnk = pin_to_desktop(self.engine.store.root)
-            self._set_footer(f"Pinned shortcut to Desktop: {lnk}")
-            self._push_notification("Desktop Shortcut Created", str(lnk), level="success")
-        except Exception as exc:
-            QMessageBox.critical(self, APP_NAME, str(exc))
+        self._run_bg(
+            lambda: pin_to_desktop(self.engine.store.root),
+            lambda lnk: (
+                self._set_footer(f"Pinned shortcut to Desktop: {lnk}"),
+                self._push_notification("Desktop Shortcut Created", str(lnk), level="success"),
+            ),
+            "Creating Desktop shortcut...",
+        )
 
     def _on_add_start_menu(self) -> None:
-        try:
-            lnk = install_start_menu_shortcut(self.engine.store.root)
-            self._set_footer(f"Created Start Menu shortcut: {lnk}")
-            self._push_notification("Start Menu Shortcut Created", str(lnk), level="success")
-        except Exception as exc:
-            QMessageBox.critical(self, APP_NAME, str(exc))
+        self._run_bg(
+            lambda: install_start_menu_shortcut(self.engine.store.root),
+            lambda lnk: (
+                self._set_footer(f"Created Start Menu shortcut: {lnk}"),
+                self._push_notification("Start Menu Shortcut Created", str(lnk), level="success"),
+            ),
+            "Creating Start Menu shortcut...",
+        )
 
     def _on_sync_app(self) -> None:
-        try:
-            app_dir = sync_runtime_to_appdata(self.engine.store.root)
-            self._set_footer(f"Synced app runtime to {app_dir}")
-            self._push_notification("AppData Runtime Synced", str(app_dir), level="success")
-        except Exception as exc:
-            QMessageBox.critical(self, APP_NAME, str(exc))
+        self._run_bg(
+            lambda: sync_runtime_to_appdata(self.engine.store.root),
+            lambda app_dir: (
+                self._set_footer(f"Synced app runtime to {app_dir}"),
+                self._push_notification("AppData Runtime Synced", str(app_dir), level="success"),
+            ),
+            "Syncing standalone runtime to AppData...",
+        )
 
     # ---- Notifications Center ----
 
@@ -3519,21 +3579,33 @@ class SecureLockerWindow(QMainWindow):
             subprocess.Popen(["explorer", str(root.resolve())])
 
     def _prune_expired_action(self) -> None:
-        removed = self.engine.prune_backups()
-        self._refresh_vaults()
-        self._set_footer(f"Pruned {len(removed)} expired backup snapshot(s).")
-        QMessageBox.information(
-            self, APP_NAME, f"Pruned {len(removed)} expired 15-day backup snapshot(s)."
+        def _done(removed: list[str]) -> None:
+            self._refresh_vaults()
+            self._set_footer(f"Pruned {len(removed)} expired backup snapshot(s).")
+            self._push_notification(
+                "Expired Backups Pruned",
+                f"Removed {len(removed)} expired (>15d) backup snapshot(s).",
+                level="info",
+            )
+
+        self._run_bg(
+            self.engine.prune_backups,
+            _done,
+            "Cleaning up expired 15-day backup snapshots...",
         )
 
     def _audit_backups_action(self) -> None:
-        report = run_diagnostics(self.engine)
-        chk = next((c for c in report["checks"] if c["key"] == "backup_integrity"), None)
-        msg = f"{chk['summary']}\n\n{chk['detail']}" if chk else "No backup check data."
-        if chk and chk["status"] == "fail":
-            QMessageBox.warning(self, f"{APP_NAME} — Backup Audit", msg)
-        else:
-            QMessageBox.information(self, f"{APP_NAME} — Backup Audit", msg)
+        def _done(report: dict[str, Any]) -> None:
+            chk = next((c for c in report["checks"] if c["key"] == "backup_integrity"), None)
+            msg = f"{chk['summary']} — {chk['detail']}" if chk else "No backup check data."
+            lvl = "error" if (chk and chk["status"] == "fail") else "success"
+            self._push_notification("Backup Integrity Audit", msg, level=lvl)
+
+        self._run_bg(
+            lambda: run_diagnostics(self.engine),
+            _done,
+            "Auditing 15-day encrypted backup SHA-256 digests...",
+        )
 
     def _export_diagnostics_action(self, report: dict[str, Any] | None = None) -> None:
         default_name = f"securelocker-diagnostics-{datetime.now().strftime('%Y%m%d-%H%M%S')}.json"
@@ -3545,14 +3617,13 @@ class SecureLockerWindow(QMainWindow):
         rep = report or run_diagnostics(self.engine)
         export_diagnostic_report(rep, Path(out_path))
         self._set_footer(f"Exported sanitized diagnostics to {out_path}")
-        QMessageBox.information(
-            self, APP_NAME, f"Diagnostic report saved (passphrases & secrets excluded):\n{out_path}"
-        )
+        self._push_notification("Diagnostic Report Exported", str(out_path), level="success")
 
     def _open_troubleshooter_dialog(self) -> None:
         dlg = QDialog(self)
         dlg.setWindowTitle(f"{APP_NAME} — Troubleshooter & Health Diagnostics")
-        dlg.resize(650, 520)
+        dlg.setWindowIcon(render_svg_icon("brand_shield", 32))
+        dlg.resize(660, 530)
         lay = QVBoxLayout(dlg)
         lay.setSpacing(10)
 
@@ -3560,7 +3631,7 @@ class SecureLockerWindow(QMainWindow):
         hdr.setWordWrap(True)
         lay.addWidget(hdr)
 
-        summary_lbl = QLabel("")
+        summary_lbl = QLabel("Running 8-point system diagnostics...")
         summary_lbl.setStyleSheet("font-weight: 700; font-size: 12.5px;")
         lay.addWidget(summary_lbl)
 
@@ -3575,20 +3646,29 @@ class SecureLockerWindow(QMainWindow):
         lay.addWidget(scroll, 1)
 
         latest_report: dict[str, Any] = {}
+        dlg_closed = False
 
-        def _populate() -> None:
+        def _on_dlg_finished(_code: int) -> None:
+            nonlocal dlg_closed
+            dlg_closed = True
+
+        dlg.finished.connect(_on_dlg_finished)
+
+        def _render_report(rep: dict[str, Any]) -> None:
             nonlocal latest_report
+            if dlg_closed:
+                return
+            latest_report = rep
             while list_lay.count():
                 item = list_lay.takeAt(0)
                 if item.widget():
                     item.widget().deleteLater()
-            latest_report = run_diagnostics(self.engine)
-            cnt = latest_report["counts"]
+            cnt = rep["counts"]
             summary_lbl.setText(
                 f"Results: {cnt['pass']} Passed  |  {cnt['warn']} Warning(s)  |  {cnt['fail']} Failed"
             )
             p = self.palette
-            for chk in latest_report["checks"]:
+            for chk in rep["checks"]:
                 card = QFrame()
                 card.setObjectName("SurfaceCard")
                 cl = QVBoxLayout(card)
@@ -3636,6 +3716,22 @@ class SecureLockerWindow(QMainWindow):
                 cl.addWidget(det)
                 list_lay.addWidget(card)
             list_lay.addStretch(1)
+            b_rerun.setEnabled(True)
+            b_exp.setEnabled(True)
+
+        def _populate() -> None:
+            if dlg_closed:
+                return
+            b_rerun.setEnabled(False)
+            b_exp.setEnabled(False)
+            summary_lbl.setText("Running 8-point system, DPAPI, ACL & SHA-256 diagnostics...")
+
+            def _fail(msg: str) -> None:
+                if not dlg_closed:
+                    b_rerun.setEnabled(True)
+                    summary_lbl.setText(f"Diagnostics failed: {msg}")
+
+            self._spawn_job(lambda: run_diagnostics(self.engine), _render_report, _fail)
 
         def _run_fix(action_name: str) -> None:
             if action_name == "open_state_dir":
@@ -3662,7 +3758,7 @@ class SecureLockerWindow(QMainWindow):
         btns.addWidget(b_cls)
         lay.addLayout(btns)
 
-        _populate()
+        QTimer.singleShot(0, _populate)
         dlg.exec()
 
     def _open_explorer_dialog(self) -> None:
@@ -3751,6 +3847,7 @@ class SecureLockerWindow(QMainWindow):
     def _open_updates_dialog(self) -> None:
         dlg = QDialog(self)
         dlg.setWindowTitle(f"{APP_NAME} — Application Updates & Release Channel")
+        dlg.setWindowIcon(render_svg_icon("brand_shield", 32))
         dlg.setMinimumWidth(560)
         lay = QVBoxLayout(dlg)
         lay.setSpacing(10)
@@ -3800,7 +3897,13 @@ class SecureLockerWindow(QMainWindow):
         lay.addWidget(pbar)
 
         update_info: dict[str, Any] = dict(self._latest_update_info)
-        active_thread: list[QThread] = []
+        dlg_closed = False
+
+        def _on_dlg_finished(_code: int) -> None:
+            nonlocal dlg_closed
+            dlg_closed = True
+
+        dlg.finished.connect(_on_dlg_finished)
 
         b_row = QHBoxLayout()
         b_check = QPushButton("Check Now")
@@ -3852,30 +3955,24 @@ class SecureLockerWindow(QMainWindow):
             b_dl.setEnabled(False)
             status_lbl.setText("Checking GitHub release manifest...")
 
-            th = QThread(dlg)
-            wk = _Worker(lambda: check_for_updates(APP_VERSION, manifest_url=m_url))
-            wk.moveToThread(th)
-            th.started.connect(wk.run)
-
             def _done(res: dict[str, Any]) -> None:
-                th.quit()
-                th.wait()
+                if dlg_closed:
+                    return
                 b_check.setEnabled(True)
                 _render_result(res)
                 if res.get("update_available"):
                     self._apply_update_check_result(res, announce=True)
 
             def _fail(msg: str) -> None:
-                th.quit()
-                th.wait()
+                if dlg_closed:
+                    return
                 b_check.setEnabled(True)
                 status_lbl.setText(f"Update check failed: {msg}")
                 notes_lbl.clear()
 
-            wk.finished.connect(_done)
-            wk.failed.connect(_fail)
-            active_thread.append(th)
-            th.start()
+            self._spawn_job(
+                lambda: check_for_updates(APP_VERSION, manifest_url=m_url), _done, _fail
+            )
 
         def _on_download() -> None:
             dl_url = str(update_info.get("download_url", ""))
@@ -3893,6 +3990,8 @@ class SecureLockerWindow(QMainWindow):
             bridge = _ProgressBridge(dlg)
 
             def _on_prog(done_b: int, total_b: int) -> None:
+                if dlg_closed:
+                    return
                 if total_b > 0:
                     pct = min(99, int(done_b * 100 / total_b))
                     pbar.setRange(0, 100)
@@ -3906,18 +4005,9 @@ class SecureLockerWindow(QMainWindow):
 
             bridge.changed.connect(_on_prog)
 
-            th = QThread(dlg)
-            wk = _Worker(
-                lambda: download_and_verify_update(
-                    dl_url, sha, upd_dir, progress_cb=bridge.changed.emit
-                )
-            )
-            wk.moveToThread(th)
-            th.started.connect(wk.run)
-
             def _dl_done(pkg_path: Path) -> None:
-                th.quit()
-                th.wait()
+                if dlg_closed:
+                    return
                 pbar.setRange(0, 100)
                 pbar.setValue(100)
                 b_check.setEnabled(True)
@@ -3934,17 +4024,20 @@ class SecureLockerWindow(QMainWindow):
                     self._exit_application()
 
             def _dl_fail(msg: str) -> None:
-                th.quit()
-                th.wait()
+                if dlg_closed:
+                    return
                 pbar.hide()
                 b_check.setEnabled(True)
                 status_lbl.setText(f"Download/verification failed: {msg}")
                 self._push_notification("Update Verification Failed", msg, level="error")
 
-            wk.finished.connect(_dl_done)
-            wk.failed.connect(_dl_fail)
-            active_thread.append(th)
-            th.start()
+            self._spawn_job(
+                lambda: download_and_verify_update(
+                    dl_url, sha, upd_dir, progress_cb=bridge.changed.emit
+                ),
+                _dl_done,
+                _dl_fail,
+            )
 
         b_check.clicked.connect(_on_check)
         b_dl.clicked.connect(_on_download)
@@ -4000,27 +4093,16 @@ class SecureLockerWindow(QMainWindow):
         if time.time() - last_chk < 86400.0:
             return
         m_url = str(cfg.get("update_manifest_url", DEFAULT_UPDATE_MANIFEST_URL))
-        th = QThread(self)
-        wk = _Worker(lambda: check_for_updates(APP_VERSION, manifest_url=m_url))
-        wk.moveToThread(th)
-        th.started.connect(wk.run)
 
         def _done(res: dict[str, Any]) -> None:
-            th.quit()
-            th.wait()
             s = self.engine.store.load_settings()
             s["last_update_check_epoch"] = time.time()
             self.engine.store.save_settings(s)
             self._apply_update_check_result(res, announce=True)
 
-        def _err(_msg: str) -> None:
-            th.quit()
-            th.wait()
-
-        wk.finished.connect(_done)
-        wk.failed.connect(_err)
-        self._startup_upd_thread = th
-        th.start()
+        self._spawn_job(
+            lambda: check_for_updates(APP_VERSION, manifest_url=m_url), _done, None
+        )
 
 
 # Alias for backward compatibility in imports
@@ -4048,6 +4130,7 @@ def main(argv: list[str] | None = None) -> int:
     app = QApplication.instance() or QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setApplicationVersion(APP_VERSION)
+    app.setWindowIcon(render_svg_icon("brand_shield", 32))
 
     if not args.no_single_instance and SingleInstanceBridge.send_activation(args.target or ""):
         return 0

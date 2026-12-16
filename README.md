@@ -244,6 +244,7 @@ file-folder-locker-project/
     ├── test_updater.py                   # Manifest SemVer & SHA-256 update tamper checks
     ├── test_diagnostics.py               # Troubleshooter checks, auto-fix & report export
     ├── test_desktop_shell_and_menubar.py # Menu Bar, .ico header, SingleInstance IPC, build
+    ├── test_ui_responsiveness_and_bugs.py # Async QThread retention, dialogs & menu guards
     └── test_gui_and_shortcuts.py         # PySide6 UI, QR matrix, .lnk shortcuts, CLI
 ```
 
@@ -256,19 +257,19 @@ python -m pip install "pyinstaller>=6.0"
 python -B scripts/build_desktop.py
 ```
 
-Produces `dist/SecureLocker/SecureLocker.exe`, portable archive `dist/SecureLocker-Portable-v1.0.1-win64.zip`, `dist/SHA256SUMS.txt`, `dist/update-manifest.json`, and (when Inno Setup `ISCC.exe` is installed) `dist/SecureLockerSetup-v1.0.1.exe`.
+Produces `dist/SecureLocker/SecureLocker.exe`, portable archive `dist/SecureLocker-Portable-v1.0.2-win64.zip`, `dist/SHA256SUMS.txt`, `dist/update-manifest.json`, and (when Inno Setup `ISCC.exe` is installed) `dist/SecureLockerSetup-v1.0.2.exe`.
 
 ---
 
 ## ✅ Verification & CI/CD Guardrails
 
-Run the full adversarial security, desktop shell, and UI test suite (`30` test cases):
+Run the full adversarial security, desktop shell, and UI test suite (`34` test cases):
 
 ```powershell
 python -B -m unittest discover -s tests -p "test_*.py" -v
 ```
 
-GitHub Actions ([vault-safety.yml](.github/workflows/vault-safety.yml) and [release-desktop.yml](.github/workflows/release-desktop.yml)) runs all `30` tests on `windows-latest`, guards against committed `*.vlslock` / `LOCKED_README.txt` / `*.lnk` / `*.dpapi` / build artifacts, builds & smoke-tests `SecureLocker.exe`, and publishes tagged `v*.*.*` desktop installers with `update-manifest.json`.
+GitHub Actions ([vault-safety.yml](.github/workflows/vault-safety.yml) and [release-desktop.yml](.github/workflows/release-desktop.yml)) runs all `34` tests on `windows-latest`, guards against committed `*.vlslock` / `LOCKED_README.txt` / `*.lnk` / `*.dpapi` / build artifacts, builds & smoke-tests `SecureLocker.exe`, and publishes tagged `v*.*.*` desktop installers with `update-manifest.json`.
 
 ---
 

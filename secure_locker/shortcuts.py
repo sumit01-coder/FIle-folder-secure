@@ -135,6 +135,7 @@ def create_windows_shortcut(
 def get_desktop_shortcut_path() -> Path:
     """Resolve user Desktop path (handles OneDrive folder redirection on Windows)."""
     if os.name == "nt":
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         res = subprocess.run(
             [
                 "powershell",
@@ -146,6 +147,7 @@ def get_desktop_shortcut_path() -> Path:
             capture_output=True,
             text=True,
             check=False,
+            creationflags=flags,
         )
         if res.returncode == 0 and res.stdout.strip():
             return Path(res.stdout.strip()) / f"{APP_NAME}.lnk"
