@@ -4990,6 +4990,15 @@ class SecureLockerWindow(QMainWindow):
                 update_info.clear()
                 update_info.update(res)
             self._apply_update_check_result(res, announce=False)
+            if res.get("authenticode_signed"):
+                pub_txt = str(res.get("publisher") or "Signed Publisher")
+                sec_badge.setText("Signed Publisher + SHA-256")
+                sec_badge.setToolTip(f"Verified Windows Authenticode publisher: {pub_txt}")
+            else:
+                sec_badge.setText("TLS + SHA-256 Verified")
+                sec_badge.setToolTip(
+                    "HTTPS + SHA-256 verified community release (SignPath OSS Authenticode onboarding)."
+                )
             if res.get("update_available"):
                 ver = str(res.get("latest_version", ""))
                 sz_txt = _format_bytes(int(res.get("size_bytes", 0)))
@@ -5171,7 +5180,11 @@ class SecureLockerWindow(QMainWindow):
 
             self._spawn_job(
                 lambda: download_and_verify_update(
-                    dl_url, sha, upd_dir, progress_cb=bridge.changed.emit
+                    dl_url,
+                    sha,
+                    upd_dir,
+                    require_authenticode=bool(update_info.get("authenticode_signed", False)),
+                    progress_cb=bridge.changed.emit,
                 ),
                 _dl_done,
                 _dl_fail,

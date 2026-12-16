@@ -1135,6 +1135,47 @@ a {
   font-size: 0.8rem;
 }
 
+.trust-callout {
+  margin-top: 16px;
+  background: #F8FAFD;
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  padding: 13px 14px;
+}
+
+.trust-callout-hdr {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.trust-callout-hdr a {
+  font-size: 0.8rem;
+  font-weight: 700;
+  color: var(--cobalt);
+  text-decoration: none;
+}
+
+.trust-callout-hdr a:hover {
+  text-decoration: underline;
+}
+
+.trust-callout p {
+  margin: 0 0 8px;
+  font-size: 0.84rem;
+  color: var(--ink-secondary);
+}
+
+.trust-verify-cmd {
+  display: block;
+  font-size: 0.78rem;
+  word-break: break-all;
+  padding: 7px 9px;
+}
+
 .history-stack {
   display: grid;
   gap: 14px;

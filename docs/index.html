@@ -487,6 +487,17 @@ SecureLockerSetup-v1.0.8.exe /SP- /SILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPP
                 <code class="meta-sha" id="manifest-sha">Published in v1.0.8 update-manifest.json &amp; SHA256SUMS.txt</code>
               </div>
             </div>
+
+            <div class="trust-callout" id="smartscreen-trust-box">
+              <div class="trust-callout-hdr">
+                <span class="badge fixed" id="signing-status-badge">COMMUNITY UNSIGNED (SIGNPATH OSS PENDING)</span>
+                <a href="https://github.com/sumit01-coder/FIle-folder-secure/blob/main/docs/signing-and-trust.md" target="_blank" rel="noopener noreferrer">Code Signing &amp; SmartScreen Guide</a>
+              </div>
+              <p id="signing-status-text">
+                New open-source Windows builds show Microsoft SmartScreen (<em>More info → Run anyway</em>) until SignPath Foundation OSS signing and Microsoft reputation finish. Always verify the SHA-256 hash in PowerShell before running:
+              </p>
+              <code class="trust-verify-cmd" id="trust-verify-cmd">Get-FileHash .\SecureLockerSetup-v1.0.8.exe -Algorithm SHA256</code>
+            </div>
           </div>
 
           <div class="release-card">

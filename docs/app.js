@@ -265,6 +265,19 @@
           if (shaEl && manifest.sha256) {
             shaEl.textContent = manifest.sha256;
           }
+          const sigBadge = document.getElementById("signing-status-badge");
+          const sigText = document.getElementById("signing-status-text");
+          const verifyCmd = document.getElementById("trust-verify-cmd");
+          if (verifyCmd && setupAsset && setupAsset.name) {
+            verifyCmd.textContent = manifest.authenticode_signed
+              ? `Get-AuthenticodeSignature .\\${setupAsset.name}`
+              : `Get-FileHash .\\${setupAsset.name} -Algorithm SHA256`;
+          }
+          if (sigBadge && sigText && manifest.authenticode_signed) {
+            sigBadge.className = "badge new";
+            sigBadge.textContent = "AUTHENTICODE DIGITALLY SIGNED";
+            sigText.textContent = `Signed release (${manifest.publisher || "Verified Publisher"}). Confirm digital signature status in PowerShell before running:`;
+          }
           const hlList = document.getElementById("live-highlights-list");
           if (hlList && Array.isArray(manifest.highlights) && manifest.highlights.length > 0) {
             hlList.innerHTML = manifest.highlights

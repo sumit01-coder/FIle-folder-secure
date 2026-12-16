@@ -7,16 +7,18 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release SemVer without leading v (e.g. 1.0.0)"
+        description: "Release SemVer without leading v (e.g. 1.0.8)"
         required: true
-        default: "1.0.0"
+        default: "1.0.8"
 
 permissions:
   contents: write
 
 jobs:
-  release-windows:
+  build-windows:
     runs-on: windows-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -48,18 +50,95 @@ jobs:
       - name: Run full verification test suite before packaging
         run: python -B -m unittest discover -s tests -p "test_*.py" -v
 
-      - name: Build .exe, Portable ZIP, Inno Setup Installer & update-manifest.json
+      - name: Build .exe (--noupx), Portable ZIP, Inno Setup Installer & update-manifest.json
         env:
           SIGNING_PFX_BASE64: ${{ secrets.SIGNING_PFX_BASE64 }}
           SIGNING_PFX_PASSWORD: ${{ secrets.SIGNING_PFX_PASSWORD }}
         run: python -B scripts/build_desktop.py --version "${{ steps.ver.outputs.version }}"
+
+      - name: Verify Authenticode signature if PFX signing was used
+        if: ${{ env.HAS_PFX == '1' }}
+        env:
+          HAS_PFX: ${{ secrets.SIGNING_PFX_BASE64 != '' && '1' || '0' }}
+        shell: pwsh
+        run: |
+          $exe = "dist/SecureLockerSetup-v${{ steps.ver.outputs.version }}.exe"
+          $sig = Get-AuthenticodeSignature -FilePath $exe
+          if ($sig.Status -ne 'Valid') {
+            Write-Error "Expected valid Authenticode signature on $exe, got: $($sig.Status)"
+            exit 1
+          }
+
+      - name: Upload release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          path: |
+            dist/SecureLockerSetup-v${{ steps.ver.outputs.version }}.exe
+            dist/SecureLocker-Portable-v${{ steps.ver.outputs.version }}-win64.zip
+            dist/SHA256SUMS.txt
+            dist/update-manifest.json
+          retention-days: 7
+
+  signpath-sign-and-release:
+    needs: build-windows
+    if: ${{ vars.SIGNPATH_PROJECT_SLUG != '' && vars.SIGNPATH_SIGNING_POLICY_SLUG != '' }}
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Submit artifacts to SignPath Foundation OSS signing
+        uses: signpath/github-action-submit-signing-request@v2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG || 'default' }}
+          github-artifact-name: release-bundle
+          wait-for-completion: true
+          output-artifact-directory: dist
+
+      - name: Verify SignPath Authenticode signature & refresh checksums/manifest
+        shell: pwsh
+        run: |
+          $ver = "${{ needs.build-windows.outputs.version }}"
+          $setup = "dist/SecureLockerSetup-v$ver.exe"
+          $sig = Get-AuthenticodeSignature -FilePath $setup
+          if ($sig.Status -ne 'Valid') {
+            Write-Error "SignPath verification failed on $setup: $($sig.Status)"
+            exit 1
+          }
+          python -B scripts/build_desktop.py --version "$ver" --out-dir dist --refresh-manifest
+
+      - name: Publish Signed GitHub Release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/SecureLockerSetup-v${{ needs.build-windows.outputs.version }}.exe
+            dist/SecureLocker-Portable-v${{ needs.build-windows.outputs.version }}-win64.zip
+            dist/SHA256SUMS.txt
+            dist/update-manifest.json
+
+  publish-release:
+    needs: build-windows
+    if: ${{ vars.SIGNPATH_PROJECT_SLUG == '' || vars.SIGNPATH_SIGNING_POLICY_SLUG == '' }}
+    runs-on: windows-latest
+    steps:
+      - name: Download release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: release-bundle
+          path: dist
 
       - name: Publish GitHub Release assets
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
           files: |
-            dist/SecureLockerSetup-v${{ steps.ver.outputs.version }}.exe
-            dist/SecureLocker-Portable-v${{ steps.ver.outputs.version }}-win64.zip
+            dist/SecureLockerSetup-v${{ needs.build-windows.outputs.version }}.exe
+            dist/SecureLocker-Portable-v${{ needs.build-windows.outputs.version }}-win64.zip
             dist/SHA256SUMS.txt
             dist/update-manifest.json

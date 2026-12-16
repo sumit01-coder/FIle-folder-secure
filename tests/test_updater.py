@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import http.server
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -208,6 +209,22 @@ class UpdaterTests(unittest.TestCase):
                     good_sha,
                     self.root / "redir_blocked",
                 )
+
+            # When require_authenticode=True on Windows, unsigned binary must fail closed
+            if os.name == "nt":
+                from secure_locker.updater import verify_windows_authenticode
+
+                auth_info = verify_windows_authenticode(saved)
+                self.assertFalse(auth_info["signed"])
+                auth_fail_dir = self.root / "auth_fail"
+                with self.assertRaises(TamperError):
+                    download_and_verify_update(
+                        f"http://127.0.0.1:{port}/setup.exe",
+                        good_sha,
+                        auth_fail_dir,
+                        require_authenticode=True,
+                    )
+                self.assertFalse((auth_fail_dir / "setup.exe").exists())
         finally:
             srv.shutdown()
             srv.server_close()

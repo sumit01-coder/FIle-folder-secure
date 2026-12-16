@@ -22,7 +22,7 @@ sys.path.insert(0, str(ROOT_DIR))
 from secure_locker.constants import APP_NAME, APP_VERSION, GITHUB_REPO
 from secure_locker.dpapi import utc_now_iso
 from secure_locker.icons import generate_multi_res_ico
-from secure_locker.updater import extract_changelog_for_version
+from secure_locker.updater import extract_changelog_for_version, verify_windows_authenticode
 
 
 def _sha256_file(path: Path) -> str:
@@ -199,6 +199,8 @@ def write_checksums_and_manifest(
     sums_path = dist_dir / "SHA256SUMS.txt"
     sums_path.write_text("\n".join(sums_lines) + ("\n" if sums_lines else ""), encoding="utf-8")
 
+    auth_signed = False
+    publisher = "Sumit Patel (Unsigned Community Build)"
     if primary_artifact is not None and primary_artifact.is_file():
         art_sha = _sha256_file(primary_artifact)
         art_size = primary_artifact.stat().st_size
@@ -206,6 +208,10 @@ def write_checksums_and_manifest(
             f"https://github.com/{GITHUB_REPO}/releases/download/"
             f"v{version}/{primary_artifact.name}"
         )
+        auth_info = verify_windows_authenticode(primary_artifact)
+        if auth_info.get("signed"):
+            auth_signed = True
+            publisher = str(auth_info.get("subject") or "Sumit Patel (Signed)")
     else:
         art_sha = "0" * 64
         art_size = 0
@@ -232,6 +238,8 @@ def write_checksums_and_manifest(
         "download_url": dl_url,
         "sha256": art_sha,
         "size_bytes": art_size,
+        "authenticode_signed": auth_signed,
+        "publisher": publisher,
     }
     manifest_path = dist_dir / "update-manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
@@ -348,6 +356,7 @@ def build_desktop(
         "--clean",
         "--noconsole",
         "--onedir",
+        "--noupx",
         "--name",
         APP_NAME,
         "--icon",
@@ -454,7 +463,26 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Only generate icon + update-manifest.json without compiling .exe",
     )
+    parser.add_argument(
+        "--refresh-manifest",
+        action="store_true",
+        help="Regenerate SHA256SUMS.txt and update-manifest.json from existing binaries in --out-dir.",
+    )
     args = parser.parse_args(argv)
+    if args.refresh_manifest:
+        out = Path(args.out_dir).resolve()
+        setup_cands = sorted(out.glob(f"{APP_NAME}Setup-v{args.version}.exe"))
+        zip_cands = sorted(out.glob(f"{APP_NAME}-Portable-v{args.version}-win64.zip"))
+        all_arts = [*setup_cands, *zip_cands]
+        primary = setup_cands[0] if setup_cands else (zip_cands[0] if zip_cands else None)
+        sums_p, man_p = write_checksums_and_manifest(
+            dist_dir=out,
+            version=args.version,
+            primary_artifact=primary,
+            all_artifacts=all_arts,
+        )
+        print(json.dumps({"checksums": str(sums_p), "manifest": str(man_p)}, indent=2))
+        return 0
     summary = build_desktop(
         out_dir=Path(args.out_dir),
         version=args.version,

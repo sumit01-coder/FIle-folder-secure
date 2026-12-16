@@ -165,7 +165,14 @@ class DesktopShellAndMenubarTests(unittest.TestCase):
         manifest = json.loads(Path(res["manifest"]).read_text(encoding="utf-8"))
         self.assertEqual(manifest["version"], "1.2.3")
         self.assertIn("download_url", manifest)
+        self.assertIn("authenticode_signed", manifest)
+        self.assertIn("publisher", manifest)
         self.assertEqual(len(manifest["sha256"]), 64)
+
+        build_src = (Path(__file__).resolve().parent.parent / "scripts" / "build_desktop.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn('"--noupx"', build_src)
 
         ver_txt = self.root / "vs_version.txt"
         write_pyinstaller_version_file(ver_txt, "1.0.3")

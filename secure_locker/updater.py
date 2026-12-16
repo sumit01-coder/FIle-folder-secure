@@ -222,6 +222,8 @@ def check_for_updates(
         "download_url": dl_url,
         "sha256": expected_sha,
         "size_bytes": int(data.get("size_bytes", 0) or 0),
+        "authenticode_signed": bool(data.get("authenticode_signed", False)),
+        "publisher": str(data.get("publisher", "")),
         "manifest_url": url,
         "release_url": str(
             data.get("release_url") or f"https://github.com/{GITHUB_REPO}/releases"
@@ -251,6 +253,47 @@ def _parse_total_from_headers(headers: Any, existing_bytes: int, status: int) ->
     return int(headers.get("Content-Length") or 0)
 
 
+def verify_windows_authenticode(binary_path: Path) -> dict[str, Any]:
+    """Verify Windows Authenticode digital signature using PowerShell Get-AuthenticodeSignature."""
+    p = Path(binary_path)
+    if os.name != "nt":
+        return {"supported": False, "signed": False, "status": "NotWindows", "subject": "", "thumbprint": ""}
+    if not p.is_file():
+        return {"supported": True, "signed": False, "status": "NotFound", "subject": "", "thumbprint": ""}
+
+    env = os.environ.copy()
+    env["SLK_PE_PATH"] = str(p.resolve())
+    ps = (
+        "$sig = Get-AuthenticodeSignature -FilePath $env:SLK_PE_PATH; "
+        "$subj = if ($sig.SignerCertificate) { $sig.SignerCertificate.Subject } else { '' }; "
+        "$thumb = if ($sig.SignerCertificate) { $sig.SignerCertificate.Thumbprint } else { '' }; "
+        "[PSCustomObject]@{ Status = [string]$sig.Status; Subject = $subj; Thumbprint = $thumb } | ConvertTo-Json -Compress"
+    )
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    res = subprocess.run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        creationflags=flags,
+    )
+    if res.returncode != 0 or not res.stdout.strip():
+        return {"supported": True, "signed": False, "status": "Error", "subject": "", "thumbprint": ""}
+    try:
+        info = json.loads(res.stdout.strip())
+    except Exception:
+        return {"supported": True, "signed": False, "status": "ParseError", "subject": "", "thumbprint": ""}
+    status = str(info.get("Status") or "Unknown")
+    return {
+        "supported": True,
+        "signed": status == "Valid",
+        "status": status,
+        "subject": str(info.get("Subject") or ""),
+        "thumbprint": str(info.get("Thumbprint") or ""),
+    }
+
+
 def download_and_verify_update(
     download_url: str,
     expected_sha256: str,
@@ -258,6 +301,7 @@ def download_and_verify_update(
     *,
     timeout: int = 120,
     max_retries: int = 5,
+    require_authenticode: bool = False,
     progress_cb: Callable[[int, int], None] | None = None,
 ) -> Path:
     """Download update binary over HTTPS with Range auto-resume and exact SHA-256 verification."""
@@ -340,6 +384,12 @@ def download_and_verify_update(
             raise TamperError(
                 f"Downloaded update SHA-256 mismatch! Expected {sha_expect[:16]}..., got {actual_sha[:16]}..."
             )
+        if require_authenticode and os.name == "nt":
+            auth = verify_windows_authenticode(tmp_path)
+            if not auth.get("signed"):
+                raise TamperError(
+                    f"Downloaded update failed Windows Authenticode signature verification ({auth.get('status', 'Unknown')})."
+                )
         os.replace(tmp_path, target_path)
         return target_path
     except Exception:
