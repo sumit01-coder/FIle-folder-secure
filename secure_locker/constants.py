@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 
 APP_NAME = "SecureLocker"
-APP_VERSION = "1.0.3"
+APP_VERSION = "1.0.4"
 TOTP_ISSUER = "SecureLocker"
 GITHUB_REPO = "sumit01-coder/FIle-folder-secure"
 DEFAULT_UPDATE_MANIFEST_URL = (
@@ -53,6 +53,7 @@ BACKUPS_DIR_NAME = "backups"
 BACKUP_MANIFEST_NAME = "manifest.json"
 CATALOG_EXT = ".catalog.dpapi"
 SETTINGS_FILE_NAME = "settings.json"
+APP_LOCK_FILE_NAME = "app_lock.dpapi"
 
 DEFAULT_BACKUP_RETENTION_DAYS = 15
 MIN_BACKUP_RETENTION_DAYS = 1

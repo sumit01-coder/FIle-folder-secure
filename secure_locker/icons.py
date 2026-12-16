@@ -206,6 +206,14 @@ _SVG_TEMPLATES: dict[str, str] = {
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
   <circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/>
 </svg>""",
+    "clock": """
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 13.5"/>
+</svg>""",
+    "key_round": """
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <circle cx="7.5" cy="15.5" r="4.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/>
+</svg>""",
 }
 
 
@@ -239,32 +247,37 @@ def render_app_icon(icon_name: str = "brand_shield") -> QIcon:
     return icon
 
 
-def resolve_ico_path(app_dir: Path | None = None) -> Path | None:
-    """Locate bundled securelocker.ico across source, AppData synced, and PyInstaller _internal layouts."""
+def resolve_asset_path(filename: str, app_dir: Path | None = None) -> Path | None:
+    """Locate a bundled asset across source, AppData synced, and PyInstaller _internal layouts."""
     candidates: list[Path] = []
     if app_dir is not None:
         base = Path(app_dir)
         candidates.extend(
             [
-                base / "securelocker.ico",
-                base / "_internal" / "secure_locker" / "assets" / "securelocker.ico",
-                base / "secure_locker" / "assets" / "securelocker.ico",
-                base / "assets" / "securelocker.ico",
+                base / filename,
+                base / "_internal" / "secure_locker" / "assets" / filename,
+                base / "secure_locker" / "assets" / filename,
+                base / "assets" / filename,
             ]
         )
     if getattr(sys, "frozen", False):
         exe_dir = Path(sys.executable).resolve().parent
         candidates.extend(
             [
-                exe_dir / "securelocker.ico",
-                exe_dir / "_internal" / "secure_locker" / "assets" / "securelocker.ico",
+                exe_dir / filename,
+                exe_dir / "_internal" / "secure_locker" / "assets" / filename,
             ]
         )
-    candidates.append(Path(__file__).resolve().parent / "assets" / "securelocker.ico")
+    candidates.append(Path(__file__).resolve().parent / "assets" / filename)
     for candidate in candidates:
         if candidate.is_file():
             return candidate
     return None
+
+
+def resolve_ico_path(app_dir: Path | None = None) -> Path | None:
+    """Locate bundled securelocker.ico across source, AppData synced, and PyInstaller _internal layouts."""
+    return resolve_asset_path("securelocker.ico", app_dir=app_dir)
 
 
 def _encode_dib_bmp_frame(img: QImage, sz: int) -> bytes:

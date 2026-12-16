@@ -726,6 +726,7 @@ class VaultStateStore:
             "auto_check_updates": False,
             "update_manifest_url": DEFAULT_UPDATE_MANIFEST_URL,
             "last_update_check_epoch": 0.0,
+            "timeline_tz": "system",
             "theme": "light",
         }
         if not self.settings_path.is_file():

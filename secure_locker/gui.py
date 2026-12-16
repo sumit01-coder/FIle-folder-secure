@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime
+import hashlib
 import os
 from pathlib import Path
 import platform
@@ -16,7 +17,7 @@ sys.dont_write_bytecode = True
 
 import cryptography
 from PySide6 import __version__ as PYSIDE_VERSION
-from PySide6.QtCore import QObject, QRectF, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QObject, QRectF, QRegularExpression, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import (
     QAction,
     QCloseEvent,
@@ -29,6 +30,7 @@ from PySide6.QtGui import (
     QPainter,
     QPen,
     QPixmap,
+    QRegularExpressionValidator,
 )
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -56,10 +58,12 @@ from PySide6.QtWidgets import (
     QSystemTrayIcon,
     QTableWidget,
     QTableWidgetItem,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
+from .app_lock import VALID_PIN_LENGTHS, AppLockManager
 from .constants import (
     APP_NAME,
     APP_VERSION,
@@ -89,6 +93,12 @@ from .shortcuts import (
     sync_runtime_to_appdata,
 )
 from .theme import FONT_MONO, PALETTES, ThemePalette, build_qss
+from .time_utils import (
+    format_full_timeline_tooltip,
+    format_live_clock,
+    format_timeline_timestamp,
+    tz_badge_text,
+)
 from .updater import (
     apply_verified_update,
     check_for_updates,
@@ -108,14 +118,78 @@ def _format_bytes(size: int) -> str:
     return f"{size} B"
 
 
-def _format_modified(iso_str: str) -> str:
-    if not iso_str:
-        return "—"
-    try:
-        dt = datetime.strptime(iso_str, "%Y-%m-%dT%H:%M:%SZ")
-        return dt.strftime("%d %b, %H:%M")
-    except ValueError:
-        return iso_str[:16]
+def _format_modified(iso_str: str, tz_pref: str = "system") -> str:
+    return format_timeline_timestamp(iso_str, tz_pref)
+
+
+def _verify_pin_modal(
+    parent: QWidget | None,
+    app_lock: AppLockManager,
+    title: str,
+    subtitle: str,
+) -> bool:
+    """Prompt for 4/6-digit Application PIN in a clean modal dialog; return True when verified."""
+    st = app_lock.get_status()
+    if not st.get("enabled"):
+        return True
+    pin_len = int(st.get("pin_length", 4))
+
+    dlg = QDialog(parent)
+    dlg.setWindowTitle(title)
+    dlg.setWindowIcon(render_app_icon("brand_shield"))
+    dlg.setMinimumWidth(380)
+    lay = QVBoxLayout(dlg)
+    lay.setSpacing(10)
+
+    hdr = QHBoxLayout()
+    ic = QLabel()
+    ic.setPixmap(render_svg_pixmap("brand_shield", 28))
+    hdr.addWidget(ic)
+    t_lbl = QLabel(subtitle)
+    t_lbl.setWordWrap(True)
+    t_lbl.setStyleSheet("font-weight: 600;")
+    hdr.addWidget(t_lbl, 1)
+    lay.addLayout(hdr)
+
+    pin_edit = QLineEdit()
+    pin_edit.setEchoMode(QLineEdit.EchoMode.Password)
+    pin_edit.setMaxLength(pin_len)
+    pin_edit.setValidator(QRegularExpressionValidator(QRegularExpression(rf"\d{{0,{pin_len}}}")))
+    pin_edit.setPlaceholderText(f"Enter {pin_len}-digit PIN")
+    pin_edit.setFont(QFont(FONT_MONO, 12))
+    lay.addWidget(pin_edit)
+
+    err_lbl = QLabel("")
+    err_lbl.setStyleSheet("color: #DC2626; font-size: 11.5px; font-weight: 600;")
+    err_lbl.setWordWrap(True)
+    err_lbl.hide()
+    lay.addWidget(err_lbl)
+
+    btns = QHBoxLayout()
+    btns.addStretch(1)
+    b_cancel = QPushButton("Cancel")
+    b_cancel.setObjectName("SecondaryBtn")
+    b_ok = QPushButton("Verify PIN")
+    b_ok.setObjectName("PrimaryBtn")
+    btns.addWidget(b_cancel)
+    btns.addWidget(b_ok)
+    lay.addLayout(btns)
+
+    def _try_verify() -> None:
+        try:
+            app_lock.verify_pin(pin_edit.text())
+            dlg.accept()
+        except Exception as exc:
+            err_lbl.setText(str(exc))
+            err_lbl.show()
+            pin_edit.clear()
+            pin_edit.setFocus()
+
+    b_cancel.clicked.connect(dlg.reject)
+    b_ok.clicked.connect(_try_verify)
+    pin_edit.returnPressed.connect(_try_verify)
+    pin_edit.setFocus()
+    return dlg.exec() == QDialog.DialogCode.Accepted
 
 
 def _render_qr_pixmap(uri: str, size: int = 160) -> QPixmap:
@@ -155,6 +229,29 @@ class _Worker(QObject):
             self.finished.emit(res)
         except Exception as exc:
             self.failed.emit(str(exc))
+
+
+class _UiCallbackRelay(QObject):
+    """Receives background QThread worker signals cleanly on the main GUI thread."""
+
+    def __init__(
+        self,
+        on_ok: Callable[[Any], None],
+        on_err: Callable[[str], None] | None = None,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._on_ok = on_ok
+        self._on_err = on_err
+
+    @Slot(object)
+    def handle_ok(self, res: Any) -> None:
+        self._on_ok(res)
+
+    @Slot(str)
+    def handle_err(self, msg: str) -> None:
+        if self._on_err is not None:
+            self._on_err(msg)
 
 
 class _TotpRingWidget(QWidget):
@@ -337,6 +434,16 @@ class _ProgressBridge(QObject):
 
     changed = Signal(int, int)
 
+    def __init__(self, parent: QObject | None = None, on_progress: Callable[[int, int], None] | None = None) -> None:
+        super().__init__(parent)
+        self._cb = on_progress
+        self.changed.connect(self._deliver, Qt.ConnectionType.QueuedConnection)
+
+    @Slot(int, int)
+    def _deliver(self, done_b: int, total_b: int) -> None:
+        if self._cb is not None:
+            self._cb(done_b, total_b)
+
 
 class _ToastBanner(QFrame):
     """Non-blocking frosted toast banner with severity icon, action button, and dismiss."""
@@ -347,7 +454,7 @@ class _ToastBanner(QFrame):
         super().__init__(parent)
         self.setObjectName("ToastBanner")
         self.setProperty("level", "info")
-        self.setFixedWidth(365)
+        self.setFixedWidth(392)
         self._action_key = ""
 
         eff = QGraphicsDropShadowEffect(self)
@@ -357,7 +464,7 @@ class _ToastBanner(QFrame):
         self.setGraphicsEffect(eff)
 
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(12, 10, 10, 10)
+        lay.setContentsMargins(14, 12, 12, 12)
         lay.setSpacing(10)
 
         self.icon_lbl = QLabel()
@@ -365,12 +472,14 @@ class _ToastBanner(QFrame):
         lay.addWidget(self.icon_lbl, 0, Qt.AlignmentFlag.AlignTop)
 
         txt_col = QVBoxLayout()
-        txt_col.setSpacing(2)
+        txt_col.setSpacing(4)
         self.title_lbl = QLabel("")
-        self.title_lbl.setStyleSheet("font-size: 12px; font-weight: 700;")
+        self.title_lbl.setWordWrap(True)
+        self.title_lbl.setStyleSheet("font-size: 12.5px; font-weight: 700;")
         self.msg_lbl = QLabel("")
         self.msg_lbl.setWordWrap(True)
-        self.msg_lbl.setStyleSheet("font-size: 11px;")
+        self.msg_lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.MinimumExpanding)
+        self.msg_lbl.setStyleSheet("font-size: 11.5px; line-height: 1.35;")
         txt_col.addWidget(self.title_lbl)
         txt_col.addWidget(self.msg_lbl)
         lay.addLayout(txt_col, 1)
@@ -439,7 +548,13 @@ class _ToastBanner(QFrame):
             icon_color = palette.accent_primary if palette else "#1668E3"
         self.icon_lbl.setPixmap(render_svg_pixmap(icon_name, 18, icon_color))
 
-        self.adjustSize()
+        toast_w = 408
+        has_act = bool(action_key and action_label)
+        txt_w = 216 if has_act else 320
+        title_h = max(18, self.title_lbl.heightForWidth(txt_w))
+        msg_h = max(16, self.msg_lbl.heightForWidth(txt_w))
+        target_h = max(72, title_h + msg_h + 32)
+        self.setFixedSize(toast_w, target_h)
         self.raise_()
         self.show()
         self._hide_timer.start(duration_ms)
@@ -457,8 +572,10 @@ class SecureLockerWindow(QMainWindow):
     ) -> None:
         super().__init__()
         self.engine = VaultEngine(state_root=state_root)
+        self.app_lock = AppLockManager(self.engine.store.root)
         self.palette: ThemePalette = PALETTES.get(theme_name, PALETTES["light"])
         self._busy = False
+        self._app_locked = False
         self._target_path = ""
         self._target_kind = "none"
         self._active_nav = "vaults"
@@ -471,6 +588,10 @@ class SecureLockerWindow(QMainWindow):
         self._last_deleted_alert_count = 0
         self._latest_update_info: dict[str, Any] = {}
         self._vault_map: dict[str, str] = {}
+        self._timeline_pref: str = str(
+            self.engine.store.load_settings().get("timeline_tz", "system")
+        )
+        self._last_tz_badge: str = tz_badge_text(self._timeline_pref)
         self._thread: QThread | None = None
         self._worker: _Worker | None = None
         self._bg_jobs: list[tuple[QThread, _Worker]] = []
@@ -495,6 +616,10 @@ class SecureLockerWindow(QMainWindow):
         if initial_target:
             self.set_target_path(initial_target)
 
+        st_lock = self.app_lock.get_status()
+        if st_lock.get("enabled") and st_lock.get("require_on_launch", True):
+            self._set_app_locked(True)
+
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._on_tick)
         self._timer.start(250)
@@ -513,7 +638,15 @@ class SecureLockerWindow(QMainWindow):
         root.setObjectName("CentralRoot")
         self.setCentralWidget(root)
 
-        outer = QVBoxLayout(root)
+        root_lay = QVBoxLayout(root)
+        root_lay.setContentsMargins(0, 0, 0, 0)
+        root_lay.setSpacing(0)
+
+        self.top_stack = QStackedWidget()
+        root_lay.addWidget(self.top_stack)
+
+        main_page = QWidget()
+        outer = QVBoxLayout(main_page)
         outer.setContentsMargins(18, 14, 18, 14)
         outer.setSpacing(12)
 
@@ -529,9 +662,136 @@ class SecureLockerWindow(QMainWindow):
 
         outer.addWidget(self._build_footer())
 
+        self.lock_gate_page = self._build_app_lock_gate_page()
+        self.top_stack.addWidget(main_page)
+        self.top_stack.addWidget(self.lock_gate_page)
+        self.top_stack.setCurrentIndex(0)
+
         self.toast_banner = _ToastBanner(self)
         self.toast_banner.actionClicked.connect(self._dispatch_notification_action)
         self._position_toast()
+
+    def _build_app_lock_gate_page(self) -> QWidget:
+        page = QWidget()
+        v = QVBoxLayout(page)
+        v.addStretch(1)
+
+        h = QHBoxLayout()
+        h.addStretch(1)
+
+        card = QFrame()
+        card.setObjectName("SurfaceCard")
+        card.setFixedWidth(440)
+        self._add_card_shadow(card)
+        c_lay = QVBoxLayout(card)
+        c_lay.setContentsMargins(28, 28, 28, 26)
+        c_lay.setSpacing(12)
+
+        self.gate_icon = QLabel()
+        self.gate_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.gate_icon.setPixmap(render_svg_pixmap("brand_shield", 52))
+        c_lay.addWidget(self.gate_icon)
+
+        t_lbl = QLabel("SecureLocker is Locked")
+        t_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        t_lbl.setStyleSheet("font-size: 18px; font-weight: 800;")
+        c_lay.addWidget(t_lbl)
+
+        self.gate_sub_lbl = QLabel(
+            "Enter your 4-digit Application PIN to view encrypted vaults, recovery options, or delete settings."
+        )
+        self.gate_sub_lbl.setWordWrap(True)
+        self.gate_sub_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.gate_sub_lbl.setObjectName("MutedLabel")
+        c_lay.addWidget(self.gate_sub_lbl)
+
+        pin_row = QHBoxLayout()
+        pin_row.setSpacing(6)
+        self.gate_pin_edit = QLineEdit()
+        self.gate_pin_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.gate_pin_edit.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.gate_pin_edit.setFont(QFont(FONT_MONO, 15))
+        self.gate_pin_edit.setPlaceholderText("Enter PIN")
+        self.gate_pin_edit.returnPressed.connect(self._on_unlock_app_gate)
+        pin_row.addWidget(self.gate_pin_edit, 1)
+
+        btn_gate_eye = QPushButton()
+        btn_gate_eye.setObjectName("IconBtn")
+        btn_gate_eye.setFixedSize(30, 30)
+        btn_gate_eye.setIcon(render_svg_icon("eye", 16, "#64748B"))
+        btn_gate_eye.clicked.connect(
+            lambda: self.gate_pin_edit.setEchoMode(
+                QLineEdit.EchoMode.Normal
+                if self.gate_pin_edit.echoMode() == QLineEdit.EchoMode.Password
+                else QLineEdit.EchoMode.Password
+            )
+        )
+        pin_row.addWidget(btn_gate_eye)
+        c_lay.addLayout(pin_row)
+
+        self.gate_err_lbl = QLabel("")
+        self.gate_err_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.gate_err_lbl.setWordWrap(True)
+        self.gate_err_lbl.setStyleSheet("color: #DC2626; font-size: 12px; font-weight: 600;")
+        self.gate_err_lbl.hide()
+        c_lay.addWidget(self.gate_err_lbl)
+
+        self.btn_gate_unlock = QPushButton("Unlock SecureLocker")
+        self.btn_gate_unlock.setObjectName("PrimaryBtn")
+        self.btn_gate_unlock.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_gate_unlock.clicked.connect(self._on_unlock_app_gate)
+        c_lay.addWidget(self.btn_gate_unlock)
+
+        self.gate_clock_lbl = QLabel("")
+        self.gate_clock_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.gate_clock_lbl.setObjectName("MutedLabel")
+        c_lay.addWidget(self.gate_clock_lbl)
+
+        h.addWidget(card)
+        h.addStretch(1)
+        v.addLayout(h)
+        v.addStretch(1)
+        return page
+
+    def _set_app_locked(self, locked: bool) -> None:
+        self._app_locked = bool(locked)
+        st = self.app_lock.get_status()
+        pin_len = int(st.get("pin_length", 4))
+        if locked:
+            self.pass_box.edit.clear()
+            self.otp_edit.clear()
+            self.gate_pin_edit.clear()
+            self.gate_pin_edit.setMaxLength(pin_len)
+            self.gate_pin_edit.setValidator(
+                QRegularExpressionValidator(QRegularExpression(rf"\d{{0,{pin_len}}}"))
+            )
+            self.gate_pin_edit.setPlaceholderText(f"Enter {pin_len}-digit PIN")
+            self.gate_sub_lbl.setText(
+                f"Enter your {pin_len}-digit Application PIN to unlock {APP_NAME}."
+            )
+            self.gate_err_lbl.hide()
+            if hasattr(self, "toast_banner"):
+                self.toast_banner.hide()
+            self.top_stack.setCurrentIndex(1)
+            self.gate_pin_edit.setFocus()
+        else:
+            self.top_stack.setCurrentIndex(0)
+        if hasattr(self, "menuBar"):
+            self.menuBar().setEnabled(not locked)
+
+    def _on_unlock_app_gate(self) -> None:
+        try:
+            self.app_lock.verify_pin(self.gate_pin_edit.text())
+        except Exception as exc:
+            self.gate_err_lbl.setText(str(exc))
+            self.gate_err_lbl.show()
+            self.gate_pin_edit.clear()
+            self.gate_pin_edit.setFocus()
+            return
+        self.gate_pin_edit.clear()
+        self.gate_err_lbl.hide()
+        self._set_app_locked(False)
+        self._set_footer("Application unlocked with PIN.")
 
     def _position_toast(self) -> None:
         if hasattr(self, "toast_banner"):
@@ -578,6 +838,19 @@ class SecureLockerWindow(QMainWindow):
         cp_lay.addWidget(cp_txt)
         row.addWidget(self.crypto_pill_wrap)
 
+        self.clock_wrap = QFrame()
+        self.clock_wrap.setObjectName("StatusFooterCard")
+        ck_lay = QHBoxLayout(self.clock_wrap)
+        ck_lay.setContentsMargins(10, 5, 12, 5)
+        ck_lay.setSpacing(6)
+        self.clock_icon = QLabel()
+        self.clock_lbl = QLabel(format_live_clock(self._timeline_pref))
+        self.clock_lbl.setStyleSheet("font-size: 11px; font-weight: 600;")
+        self.clock_lbl.setToolTip("Automatic live timeline synced to system clock & timezone")
+        ck_lay.addWidget(self.clock_icon)
+        ck_lay.addWidget(self.clock_lbl)
+        row.addWidget(self.clock_wrap)
+
         row.addStretch(1)
 
         self.btn_update_pill = QPushButton(" Update Ready")
@@ -586,6 +859,13 @@ class SecureLockerWindow(QMainWindow):
         self.btn_update_pill.clicked.connect(self._open_updates_dialog)
         self.btn_update_pill.hide()
         row.addWidget(self.btn_update_pill)
+
+        self.btn_lock_app = QPushButton("Lock App")
+        self.btn_lock_app.setObjectName("HeaderPillBtn")
+        self.btn_lock_app.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_lock_app.setToolTip("Lock SecureLocker window behind 4/6-digit Application PIN")
+        self.btn_lock_app.clicked.connect(self._on_lock_app_clicked)
+        row.addWidget(self.btn_lock_app)
 
         self.btn_pin_desktop = QPushButton("Pin Desktop")
         self.btn_pin_desktop.setObjectName("HeaderPillBtn")
@@ -1496,6 +1776,21 @@ class SecureLockerWindow(QMainWindow):
         self.chk_protect_backups.setChecked(bool(settings.get("protect_backup_snapshots", True)))
         lay.addWidget(self.chk_protect_backups)
 
+        tz_row = QHBoxLayout()
+        tz_lbl = QLabel("Timeline & clock:")
+        tz_lbl.setFixedWidth(180)
+        self.combo_timeline_tz = QComboBox()
+        self.combo_timeline_tz.addItem(
+            f"System Automatic — Auto-Sync ({tz_badge_text('system')})", "system"
+        )
+        self.combo_timeline_tz.addItem("India Standard Time — IST (+05:30)", "ist")
+        self.combo_timeline_tz.addItem("Coordinated Universal Time — UTC (+00:00)", "utc")
+        idx_tz = self.combo_timeline_tz.findData(self._timeline_pref)
+        self.combo_timeline_tz.setCurrentIndex(max(0, idx_tz))
+        tz_row.addWidget(tz_lbl)
+        tz_row.addWidget(self.combo_timeline_tz, 1)
+        lay.addLayout(tz_row)
+
         ret_row = QHBoxLayout()
         ret_lbl = QLabel("Backup retention window:")
         ret_lbl.setFixedWidth(180)
@@ -1528,6 +1823,58 @@ class SecureLockerWindow(QMainWindow):
         mir_row.addWidget(btn_mir_clr)
         lay.addLayout(mir_row)
 
+        # Application Lock PIN Card (4-digit or 6-digit preference)
+        pin_card = QFrame()
+        pin_card.setObjectName("SurfaceCard")
+        pl = QVBoxLayout(pin_card)
+        pl.setContentsMargins(14, 12, 14, 12)
+        pl.setSpacing(8)
+
+        pl_hdr = QHBoxLayout()
+        pl_title = QLabel("Application Lock & Uninstall / Delete PIN")
+        pl_title.setObjectName("CardTitle")
+        self.app_lock_badge = QLabel("Not Configured")
+        self.app_lock_badge.setObjectName("NeutralBadge")
+        pl_hdr.addWidget(pl_title)
+        pl_hdr.addStretch(1)
+        pl_hdr.addWidget(self.app_lock_badge)
+        pl.addLayout(pl_hdr)
+
+        pl_row = QHBoxLayout()
+        pl_row.addWidget(QLabel("Preferred PIN length:"))
+        self.combo_pin_len = QComboBox()
+        for digits in VALID_PIN_LENGTHS:
+            self.combo_pin_len.addItem(f"{digits}-digit numeric PIN", digits)
+        pl_row.addWidget(self.combo_pin_len)
+        pl_row.addStretch(1)
+        pl.addLayout(pl_row)
+
+        self.chk_pin_launch = QCheckBox(
+            "Require Application PIN whenever opening SecureLocker"
+        )
+        self.chk_pin_delete = QCheckBox(
+            "Require Application PIN to uninstall SecureLocker, purge backups, or disable Delete-Guard"
+        )
+        pl.addWidget(self.chk_pin_launch)
+        pl.addWidget(self.chk_pin_delete)
+
+        pin_btns = QHBoxLayout()
+        self.btn_set_pin = QPushButton("Set / Change PIN...")
+        self.btn_set_pin.setObjectName("PrimaryBtn")
+        self.btn_set_pin.clicked.connect(self._on_configure_app_pin)
+        self.btn_disable_pin = QPushButton("Disable PIN...")
+        self.btn_disable_pin.setObjectName("SecondaryBtn")
+        self.btn_disable_pin.clicked.connect(self._on_disable_app_pin)
+        btn_lock_now = QPushButton("Lock App Now")
+        btn_lock_now.setObjectName("SecondaryBtn")
+        btn_lock_now.clicked.connect(self._on_lock_app_clicked)
+        pin_btns.addWidget(self.btn_set_pin)
+        pin_btns.addWidget(self.btn_disable_pin)
+        pin_btns.addWidget(btn_lock_now)
+        pin_btns.addStretch(1)
+        pl.addLayout(pin_btns)
+        lay.addWidget(pin_card)
+
         self.chk_minimize_tray = QCheckBox(
             "Minimize to Windows System Tray when closing window"
         )
@@ -1540,14 +1887,19 @@ class SecureLockerWindow(QMainWindow):
         self.chk_auto_updates.setChecked(bool(settings.get("auto_check_updates", False)))
         lay.addWidget(self.chk_auto_updates)
 
+        self._refresh_app_lock_ui()
+
         # Connect persistence signals after all widgets exist
-        self.chk_delete_guard.toggled.connect(self._save_protection_settings)
+        self.chk_delete_guard.toggled.connect(self._on_toggle_delete_guard)
         self.chk_shadow_backup.toggled.connect(self._save_protection_settings)
         self.chk_keep_backup.toggled.connect(self._save_protection_settings)
-        self.chk_protect_backups.toggled.connect(self._save_protection_settings)
+        self.chk_protect_backups.toggled.connect(self._on_toggle_protect_backups)
+        self.combo_timeline_tz.currentIndexChanged.connect(self._on_timeline_pref_changed)
         self.spin_retention_days.valueChanged.connect(lambda _v: self._save_protection_settings())
         self.chk_minimize_tray.toggled.connect(self._save_protection_settings)
         self.chk_auto_updates.toggled.connect(self._save_protection_settings)
+        self.chk_pin_launch.toggled.connect(self._on_pin_flags_changed)
+        self.chk_pin_delete.toggled.connect(self._on_pin_flags_changed)
 
         row = QHBoxLayout()
         b1 = QPushButton("Pin Desktop Shortcut")
@@ -1699,6 +2051,7 @@ class SecureLockerWindow(QMainWindow):
         a_lay.addLayout(btn_row)
 
         self.busy_bar = QProgressBar()
+        self.busy_bar.setObjectName("BusyBar")
         self.busy_bar.setRange(0, 0)
         self.busy_bar.hide()
         a_lay.addWidget(self.busy_bar)
@@ -1817,6 +2170,11 @@ class SecureLockerWindow(QMainWindow):
         m_file.addAction(act_export_diag)
 
         m_file.addSeparator()
+
+        act_lock_app = QAction("Lock Application (PIN)", self)
+        act_lock_app.setShortcut(QKeySequence("Ctrl+Alt+L"))
+        act_lock_app.triggered.connect(self._on_lock_app_clicked)
+        m_file.addAction(act_lock_app)
 
         act_exit = QAction("Exit", self)
         act_exit.setShortcut(QKeySequence("Alt+F4"))
@@ -2074,6 +2432,10 @@ class SecureLockerWindow(QMainWindow):
 
         self.brand_icon.setPixmap(render_svg_pixmap("brand_shield", 36))
         self.crypto_pill_icon.setPixmap(render_svg_pixmap("shield_check_green", 16))
+        self.clock_icon.setPixmap(render_svg_pixmap("clock", 14, p.accent_primary))
+        if hasattr(self, "gate_icon"):
+            self.gate_icon.setPixmap(render_svg_pixmap("brand_shield", 52))
+        self.btn_lock_app.setIcon(render_svg_icon("lock", 13, p.text_primary))
         self.btn_pin_desktop.setIcon(render_svg_icon("pin", 14, p.accent_primary))
         self.btn_start_menu.setIcon(render_svg_icon("workspace", 14, p.text_primary))
         self.btn_sync.setIcon(render_svg_icon("refresh", 14, p.text_primary))
@@ -2362,7 +2724,8 @@ class SecureLockerWindow(QMainWindow):
             dpapi_ok = bool(item.get("dpapi_state_present"))
             size_b = int(item.get("size_bytes") or 0)
             entry_cnt = int(item.get("entry_count") or 0)
-            modified = _format_modified(item.get("updated_utc", ""))
+            raw_upd = str(item.get("updated_utc", ""))
+            modified = _format_modified(raw_upd, self._timeline_pref)
 
             # Column 0: Icon + Name
             name_cell = QWidget()
@@ -2398,7 +2761,9 @@ class SecureLockerWindow(QMainWindow):
 
             size_str = f"{entry_cnt} items" if (mode == "folder" and entry_cnt) else _format_bytes(size_b)
             self.vault_table.setItem(r_idx, 2, QTableWidgetItem(size_str))
-            self.vault_table.setItem(r_idx, 3, QTableWidgetItem(modified))
+            mod_item = QTableWidgetItem(modified)
+            mod_item.setToolTip(format_full_timeline_tooltip(raw_upd, self._timeline_pref))
+            self.vault_table.setItem(r_idx, 3, mod_item)
 
             # Column 4: Status Badge Pill
             pill_wrap = QWidget()
@@ -2543,9 +2908,12 @@ class SecureLockerWindow(QMainWindow):
         self.activity_table.setRowCount(len(items))
         for idx, row in enumerate(items):
             self.activity_table.setRowHeight(idx, 32)
-            self.activity_table.setItem(
-                idx, 0, QTableWidgetItem(_format_modified(row.get("timestamp", "")))
+            raw_ts = str(row.get("timestamp", ""))
+            ts_item = QTableWidgetItem(
+                format_timeline_timestamp(raw_ts, self._timeline_pref, include_seconds=True)
             )
+            ts_item.setToolTip(format_full_timeline_tooltip(raw_ts, self._timeline_pref))
+            self.activity_table.setItem(idx, 0, ts_item)
             self.activity_table.setItem(idx, 1, QTableWidgetItem(row.get("action", "")))
             self.activity_table.setItem(idx, 2, QTableWidgetItem(row.get("label", "")))
             self.activity_table.setItem(idx, 3, QTableWidgetItem(row.get("detail", "")))
@@ -2690,6 +3058,21 @@ class SecureLockerWindow(QMainWindow):
 
     def _on_tick(self) -> None:
         self.totp_ring.set_remaining(totp_seconds_remaining())
+        now_txt = format_live_clock(self._timeline_pref)
+        if hasattr(self, "clock_lbl") and self.clock_lbl.text() != now_txt:
+            self.clock_lbl.setText(now_txt)
+        if hasattr(self, "gate_clock_lbl") and self.gate_clock_lbl.text() != now_txt:
+            self.gate_clock_lbl.setText(now_txt)
+        cur_badge = tz_badge_text(self._timeline_pref)
+        if cur_badge != self._last_tz_badge:
+            self._last_tz_badge = cur_badge
+            if hasattr(self, "combo_timeline_tz"):
+                self.combo_timeline_tz.setItemText(
+                    0, f"System Automatic — Auto-Sync ({tz_badge_text('system')})"
+                )
+            self._refresh_vaults()
+            self._refresh_activity()
+            self._set_footer(f"System timeline updated automatically to {cur_badge}.")
 
     def _on_enter_in_action(self) -> None:
         if self.btn_unlock.isVisible() and self.btn_unlock.isEnabled():
@@ -2757,19 +3140,13 @@ class SecureLockerWindow(QMainWindow):
         on_ok: Callable[[Any], None],
         on_err: Callable[[str], None] | None = None,
     ) -> tuple[QThread, _Worker]:
-        """Run a callable on a retained QThread + _Worker so Python never GCs workers mid-flight."""
+        """Run a callable on a retained QThread + _Worker and marshal callbacks onto the GUI thread."""
         th = QThread(self)
         wk = _Worker(fn)
         job = (th, wk)
         self._bg_jobs.append(job)
         wk.moveToThread(th)
         th.started.connect(wk.run)
-
-        def _cleanup_job() -> None:
-            if job in self._bg_jobs:
-                self._bg_jobs.remove(job)
-            wk.deleteLater()
-            th.deleteLater()
 
         def _ok(res: Any) -> None:
             th.quit()
@@ -2780,8 +3157,17 @@ class SecureLockerWindow(QMainWindow):
             if on_err is not None:
                 on_err(msg)
 
-        wk.finished.connect(_ok)
-        wk.failed.connect(_fail)
+        relay = _UiCallbackRelay(_ok, _fail, parent=self)
+
+        def _cleanup_job() -> None:
+            if job in self._bg_jobs:
+                self._bg_jobs.remove(job)
+            wk.deleteLater()
+            relay.deleteLater()
+            th.deleteLater()
+
+        wk.finished.connect(relay.handle_ok, Qt.ConnectionType.QueuedConnection)
+        wk.failed.connect(relay.handle_err, Qt.ConnectionType.QueuedConnection)
         th.finished.connect(_cleanup_job)
         th.start()
         return job
@@ -2816,8 +3202,9 @@ class SecureLockerWindow(QMainWindow):
             self._set_footer(msg, tone="error")
             QMessageBox.critical(self, APP_NAME, msg)
 
-        self._worker.finished.connect(_ok)
-        self._worker.failed.connect(_err)
+        self._bg_relay = _UiCallbackRelay(_ok, _err, parent=self)
+        self._worker.finished.connect(self._bg_relay.handle_ok, Qt.ConnectionType.QueuedConnection)
+        self._worker.failed.connect(self._bg_relay.handle_err, Qt.ConnectionType.QueuedConnection)
         self._thread.start()
 
     # ---- Vault Actions ----
@@ -2898,9 +3285,10 @@ class SecureLockerWindow(QMainWindow):
             v_item.setToolTip(str(s.get("backup_path", "")))
             v_item.setData(Qt.ItemDataRole.UserRole, s)
             self.snapshots_table.setItem(idx, 0, v_item)
-            self.snapshots_table.setItem(
-                idx, 1, QTableWidgetItem(_format_modified(str(s.get("created_utc", ""))))
-            )
+            raw_snap_ts = str(s.get("created_utc", ""))
+            snap_ts_item = QTableWidgetItem(_format_modified(raw_snap_ts, self._timeline_pref))
+            snap_ts_item.setToolTip(format_full_timeline_tooltip(raw_snap_ts, self._timeline_pref))
+            self.snapshots_table.setItem(idx, 1, snap_ts_item)
             self.snapshots_table.setItem(
                 idx, 2, QTableWidgetItem(_format_bytes(int(s.get("size_bytes", 0))))
             )
@@ -3066,6 +3454,8 @@ class SecureLockerWindow(QMainWindow):
         self._run_bg(_do, _done, "Verifying 2FA, AES-256-GCM tags, and restoring snapshot...")
 
     def _on_purge_snapshot(self, rec: dict[str, Any]) -> None:
+        if not self._verify_delete_pin_if_required("purging a protected 15-day backup snapshot"):
+            return
         creds = self._prompt_auth_dialog(
             "Purge Protected 15-Day Snapshot",
             f"Authenticate with Passphrase + 2FA to permanently purge protected snapshot "
@@ -3085,6 +3475,266 @@ class SecureLockerWindow(QMainWindow):
 
         self._run_bg(_do, _done, "Authenticating 2FA and removing NTFS Delete-Guard...")
 
+    def _verify_delete_pin_if_required(self, action_desc: str) -> bool:
+        st = self.app_lock.get_status()
+        if not (st.get("enabled") and st.get("require_on_delete", True)):
+            return True
+        return _verify_pin_modal(
+            self,
+            self.app_lock,
+            f"{APP_NAME} — Application PIN Required",
+            f"Enter your {st['pin_length']}-digit Application PIN before {action_desc}.",
+        )
+
+    def _on_toggle_delete_guard(self, checked: bool) -> None:
+        if not checked and not self._verify_delete_pin_if_required("disabling NTFS Delete-Guard"):
+            self.chk_delete_guard.blockSignals(True)
+            self.chk_delete_guard.setChecked(True)
+            self.chk_delete_guard.blockSignals(False)
+            return
+        self._save_protection_settings()
+
+    def _on_toggle_protect_backups(self, checked: bool) -> None:
+        if not checked and not self._verify_delete_pin_if_required(
+            "disabling 15-day backup snapshot Delete-Guard"
+        ):
+            self.chk_protect_backups.blockSignals(True)
+            self.chk_protect_backups.setChecked(True)
+            self.chk_protect_backups.blockSignals(False)
+            return
+        self._save_protection_settings()
+
+    def _on_timeline_pref_changed(self) -> None:
+        if not hasattr(self, "combo_timeline_tz"):
+            return
+        self._timeline_pref = str(self.combo_timeline_tz.currentData() or "system")
+        self._last_tz_badge = tz_badge_text(self._timeline_pref)
+        if hasattr(self, "clock_lbl"):
+            self.clock_lbl.setText(format_live_clock(self._timeline_pref))
+        self._save_protection_settings()
+        self._refresh_vaults()
+        self._refresh_activity()
+        self._set_footer(f"Updated timeline display to {self._last_tz_badge}.")
+
+    def _refresh_app_lock_ui(self) -> None:
+        st = self.app_lock.get_status()
+        enabled = bool(st.get("enabled"))
+        pin_len = int(st.get("pin_length", 4))
+        if hasattr(self, "app_lock_badge"):
+            self.app_lock_badge.setText(
+                f"Enabled ({pin_len}-digit PIN)" if enabled else "Not Configured"
+            )
+            self.app_lock_badge.setObjectName("GreenBadge" if enabled else "NeutralBadge")
+            self.app_lock_badge.style().unpolish(self.app_lock_badge)
+            self.app_lock_badge.style().polish(self.app_lock_badge)
+        if hasattr(self, "combo_pin_len"):
+            idx = self.combo_pin_len.findData(pin_len)
+            if idx >= 0:
+                self.combo_pin_len.setCurrentIndex(idx)
+        for chk, val in (
+            (getattr(self, "chk_pin_launch", None), st.get("require_on_launch", True)),
+            (getattr(self, "chk_pin_delete", None), st.get("require_on_delete", True)),
+        ):
+            if chk is not None:
+                chk.blockSignals(True)
+                chk.setChecked(bool(val))
+                chk.setEnabled(enabled)
+                chk.blockSignals(False)
+        if hasattr(self, "btn_disable_pin"):
+            self.btn_disable_pin.setEnabled(enabled)
+        if hasattr(self, "btn_lock_app"):
+            self.btn_lock_app.setText("Lock App" if enabled else "Set App PIN")
+
+    def _on_lock_app_clicked(self) -> None:
+        if self.app_lock.is_enabled():
+            self._set_app_locked(True)
+            self._set_footer("SecureLocker locked with Application PIN.")
+        else:
+            self._on_configure_app_pin()
+
+    def _on_pin_flags_changed(self) -> None:
+        if not self.app_lock.is_enabled():
+            return
+        cur = self._prompt_pin_value(
+            "Confirm PIN Preference Change",
+            "Enter your current Application PIN to update launch/delete lock rules:",
+        )
+        if cur is None:
+            self._refresh_app_lock_ui()
+            return
+        try:
+            self.app_lock.update_preferences(
+                current_pin=cur,
+                require_on_launch=self.chk_pin_launch.isChecked(),
+                require_on_delete=self.chk_pin_delete.isChecked(),
+            )
+            self._refresh_app_lock_ui()
+            self._set_footer("Updated Application PIN enforcement settings.")
+        except Exception as exc:
+            self._refresh_app_lock_ui()
+            QMessageBox.critical(self, APP_NAME, str(exc))
+
+    def _prompt_pin_value(self, title: str, subtitle: str) -> str | None:
+        st = self.app_lock.get_status()
+        pin_len = int(st.get("pin_length", 4))
+        dlg = QDialog(self)
+        dlg.setWindowTitle(title)
+        dlg.setWindowIcon(render_app_icon("brand_shield"))
+        dlg.setMinimumWidth(360)
+        lay = QVBoxLayout(dlg)
+        lay.setSpacing(10)
+        lbl = QLabel(subtitle)
+        lbl.setWordWrap(True)
+        lay.addWidget(lbl)
+        e = QLineEdit()
+        e.setEchoMode(QLineEdit.EchoMode.Password)
+        e.setMaxLength(pin_len)
+        e.setValidator(QRegularExpressionValidator(QRegularExpression(rf"\d{{0,{pin_len}}}")))
+        e.setPlaceholderText(f"Current {pin_len}-digit PIN")
+        e.setFont(QFont(FONT_MONO, 12))
+        lay.addWidget(e)
+        btns = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        btns.accepted.connect(dlg.accept)
+        btns.rejected.connect(dlg.reject)
+        lay.addWidget(btns)
+        e.returnPressed.connect(dlg.accept)
+        e.setFocus()
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return None
+        return e.text().strip()
+
+    def _on_configure_app_pin(self) -> None:
+        st = self.app_lock.get_status()
+        already_enabled = bool(st.get("enabled"))
+        cur_len = int(st.get("pin_length", 4))
+        pref_len = int(
+            self.combo_pin_len.currentData() if hasattr(self, "combo_pin_len") else cur_len
+        )
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"{APP_NAME} — Configure Application Lock PIN")
+        dlg.setWindowIcon(render_app_icon("brand_shield"))
+        dlg.setMinimumWidth(410)
+        lay = QVBoxLayout(dlg)
+        lay.setSpacing(10)
+
+        len_combo = QComboBox()
+        for digits in VALID_PIN_LENGTHS:
+            len_combo.addItem(f"{digits}-digit numeric PIN", digits)
+        len_combo.setCurrentIndex(1 if pref_len == 6 else 0)
+        lay.addWidget(QLabel("Choose PIN length:"))
+        lay.addWidget(len_combo)
+
+        e_cur: QLineEdit | None = None
+        if already_enabled:
+            lay.addWidget(QLabel(f"Current {cur_len}-digit PIN:"))
+            e_cur = QLineEdit()
+            e_cur.setEchoMode(QLineEdit.EchoMode.Password)
+            e_cur.setMaxLength(cur_len)
+            e_cur.setValidator(
+                QRegularExpressionValidator(QRegularExpression(rf"\d{{0,{cur_len}}}"))
+            )
+            e_cur.setFont(QFont(FONT_MONO, 11))
+            lay.addWidget(e_cur)
+
+        lay.addWidget(QLabel("New Application PIN:"))
+        e_new = QLineEdit()
+        e_new.setEchoMode(QLineEdit.EchoMode.Password)
+        e_new.setFont(QFont(FONT_MONO, 11))
+        lay.addWidget(e_new)
+
+        lay.addWidget(QLabel("Confirm New Application PIN:"))
+        e_cnf = QLineEdit()
+        e_cnf.setEchoMode(QLineEdit.EchoMode.Password)
+        e_cnf.setFont(QFont(FONT_MONO, 11))
+        lay.addWidget(e_cnf)
+
+        chk_l = QCheckBox("Require PIN when opening SecureLocker")
+        chk_l.setChecked(bool(st.get("require_on_launch", True)))
+        chk_d = QCheckBox("Require PIN to uninstall SecureLocker or purge protected backups")
+        chk_d.setChecked(bool(st.get("require_on_delete", True)))
+        lay.addWidget(chk_l)
+        lay.addWidget(chk_d)
+
+        err_lbl = QLabel("")
+        err_lbl.setStyleSheet("color: #DC2626; font-size: 11.5px; font-weight: 600;")
+        err_lbl.setWordWrap(True)
+        err_lbl.hide()
+        lay.addWidget(err_lbl)
+
+        def _sync_validators() -> None:
+            dlen = int(len_combo.currentData() or 4)
+            rx = QRegularExpressionValidator(QRegularExpression(rf"\d{{0,{dlen}}}"))
+            for field in (e_new, e_cnf):
+                field.setMaxLength(dlen)
+                field.setValidator(rx)
+                field.setPlaceholderText(f"Enter {dlen} digits (0-9)")
+                if len(field.text()) > dlen:
+                    field.setText(field.text()[:dlen])
+
+        len_combo.currentIndexChanged.connect(_sync_validators)
+        _sync_validators()
+
+        btns = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        btns.rejected.connect(dlg.reject)
+        lay.addWidget(btns)
+
+        def _on_save() -> None:
+            dlen = int(len_combo.currentData() or 4)
+            p1 = e_new.text().strip()
+            p2 = e_cnf.text().strip()
+            if p1 != p2:
+                err_lbl.setText("PIN entries do not match.")
+                err_lbl.show()
+                return
+            try:
+                self.app_lock.configure_pin(
+                    p1,
+                    pin_length=dlen,
+                    current_pin=e_cur.text().strip() if e_cur is not None else None,
+                    require_on_launch=chk_l.isChecked(),
+                    require_on_delete=chk_d.isChecked(),
+                )
+                dlg.accept()
+            except Exception as exc:
+                err_lbl.setText(str(exc))
+                err_lbl.show()
+
+        btns.accepted.connect(_on_save)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._refresh_app_lock_ui()
+            self._set_footer("Saved DPAPI-sealed Application Lock PIN.")
+            self._push_notification(
+                "Application Lock Enabled",
+                f"{int(len_combo.currentData())}-digit Application PIN is now active for launch & uninstall/delete actions.",
+                level="success",
+            )
+
+    def _on_disable_app_pin(self) -> None:
+        if not self.app_lock.is_enabled():
+            return
+        cur = self._prompt_pin_value(
+            "Disable Application Lock PIN",
+            "Enter your current Application PIN to disable launch & uninstall/delete PIN protection:",
+        )
+        if cur is None:
+            return
+        try:
+            self.app_lock.disable_pin(cur)
+            self._refresh_app_lock_ui()
+            self._set_footer("Application Lock PIN disabled.")
+            self._push_notification(
+                "Application Lock Disabled",
+                "Application PIN requirement has been turned off.",
+                level="warn",
+            )
+        except Exception as exc:
+            QMessageBox.critical(self, APP_NAME, str(exc))
+
     def _save_protection_settings(self) -> None:
         existing = self.engine.store.load_settings()
         min_tray = self.chk_minimize_tray.isChecked()
@@ -3102,6 +3752,7 @@ class SecureLockerWindow(QMainWindow):
                 "secondary_backup_dir": self.mirror_dir_edit.text().strip(),
                 "minimize_to_tray": min_tray,
                 "auto_check_updates": self.chk_auto_updates.isChecked(),
+                "timeline_tz": self._timeline_pref,
                 "theme": self.palette.name,
             }
         )
@@ -3387,7 +4038,7 @@ class SecureLockerWindow(QMainWindow):
         show_toast: bool = True,
         tray_popup: bool = False,
     ) -> None:
-        ts_str = datetime.now().strftime("%H:%M:%S")
+        ts_str = format_live_clock(self._timeline_pref)
         if dedupe_key:
             for existing in self._notifications:
                 if existing.get("dedupe_key") == dedupe_key:
@@ -3805,6 +4456,8 @@ class SecureLockerWindow(QMainWindow):
             self._set_footer("Registered .vlslock association & Explorer menu in HKCU.")
 
         def _do_disable() -> None:
+            if not self._verify_delete_pin_if_required("removing Windows Explorer integration"):
+                return
             unregister_explorer_integration()
             _refresh_status()
             self._set_footer("Removed SecureLocker HKCU Explorer entries.")
@@ -3845,17 +4498,22 @@ class SecureLockerWindow(QMainWindow):
             self.btn_update_pill.hide()
 
     def _open_updates_dialog(self) -> None:
+        from urllib.parse import urlparse
+
         dlg = QDialog(self)
         dlg.setWindowTitle(f"{APP_NAME} — Application Updates & Release Channel")
         dlg.setWindowIcon(render_app_icon("brand_shield"))
-        dlg.setMinimumWidth(560)
+        dlg.setMinimumWidth(610)
         lay = QVBoxLayout(dlg)
-        lay.setSpacing(10)
+        lay.setSpacing(12)
 
         hdr = QHBoxLayout()
         ver_lbl = QLabel(f"Installed Version: v{APP_VERSION}")
-        ver_lbl.setStyleSheet("font-weight: 700; font-size: 13px;")
+        ver_lbl.setStyleSheet("font-weight: 700; font-size: 13.5px;")
         hdr.addWidget(ver_lbl)
+        latest_pill = QLabel("Up to Date")
+        latest_pill.setObjectName("NeutralBadge")
+        hdr.addWidget(latest_pill)
         hdr.addStretch(1)
         sec_badge = QLabel("TLS + SHA-256 Verified")
         sec_badge.setObjectName("GreenBadge")
@@ -3864,20 +4522,36 @@ class SecureLockerWindow(QMainWindow):
 
         cfg = self.engine.store.load_settings()
         url_row = QHBoxLayout()
-        url_row.addWidget(QLabel("Update Feed:"))
+        lbl_feed = QLabel("Update Feed:")
+        lbl_feed.setFixedWidth(84)
+        url_row.addWidget(lbl_feed)
         url_edit = QLineEdit(str(cfg.get("update_manifest_url", DEFAULT_UPDATE_MANIFEST_URL)))
+        url_edit.setCursorPosition(0)
         url_row.addWidget(url_edit, 1)
         lay.addLayout(url_row)
 
-        status_lbl = QLabel("Click 'Check Now' to query release manifest (HTTPS + SHA-256 verified).")
-        status_lbl.setStyleSheet("font-weight: 600;")
-        status_lbl.setWordWrap(True)
-        lay.addWidget(status_lbl)
+        info_card = QFrame()
+        info_card.setObjectName("SurfaceCard")
+        il = QVBoxLayout(info_card)
+        il.setContentsMargins(14, 12, 14, 12)
+        il.setSpacing(8)
 
-        notes_lbl = QLabel("")
-        notes_lbl.setObjectName("MutedLabel")
-        notes_lbl.setWordWrap(True)
-        lay.addWidget(notes_lbl)
+        status_lbl = QLabel(
+            "Click 'Check Now' to query release manifest (HTTPS + SHA-256 verified)."
+        )
+        status_lbl.setStyleSheet("font-weight: 700; font-size: 12.5px;")
+        status_lbl.setWordWrap(True)
+        il.addWidget(status_lbl)
+
+        time_lbl = QLabel(f"Timeline: {tz_badge_text(self._timeline_pref)}")
+        time_lbl.setObjectName("MutedLabel")
+        il.addWidget(time_lbl)
+
+        notes_box = QTextEdit()
+        notes_box.setReadOnly(True)
+        notes_box.setMaximumHeight(82)
+        notes_box.setPlaceholderText("Release notes for the latest build will appear here.")
+        il.addWidget(notes_box)
 
         sha_row = QHBoxLayout()
         sha_edit = QLineEdit()
@@ -3889,14 +4563,17 @@ class SecureLockerWindow(QMainWindow):
         b_copy_sha.clicked.connect(lambda: self._copy_text(sha_edit.text(), "Update SHA-256"))
         sha_row.addWidget(sha_edit, 1)
         sha_row.addWidget(b_copy_sha)
-        lay.addLayout(sha_row)
+        il.addLayout(sha_row)
 
         pbar = QProgressBar()
         pbar.setRange(0, 100)
+        pbar.setFormat("%p%")
         pbar.hide()
-        lay.addWidget(pbar)
+        il.addWidget(pbar)
+        lay.addWidget(info_card)
 
         update_info: dict[str, Any] = dict(self._latest_update_info)
+        verified_pkg_path: Path | None = None
         dlg_closed = False
 
         def _on_dlg_finished(_code: int) -> None:
@@ -3907,34 +4584,123 @@ class SecureLockerWindow(QMainWindow):
 
         b_row = QHBoxLayout()
         b_check = QPushButton("Check Now")
-        b_check.setObjectName("PrimaryBtn")
-        b_dl = QPushButton("Download, Verify && Apply")
-        b_dl.setObjectName("SecondaryBtn")
+        b_check.setObjectName("SecondaryBtn")
+        b_dl = QPushButton("Download & Verify SHA-256")
+        b_dl.setObjectName("PrimaryBtn")
         b_dl.setEnabled(False)
+        b_install = QPushButton("Install Update && Restart App")
+        b_install.setObjectName("SuccessActionBtn")
+        b_install.hide()
+        b_open_dir = QPushButton("Open Folder")
+        b_open_dir.setObjectName("SecondaryBtn")
+        b_open_dir.hide()
         b_cls = QPushButton("Close")
         b_cls.setObjectName("SecondaryBtn")
         b_cls.clicked.connect(dlg.reject)
         b_row.addWidget(b_check)
         b_row.addWidget(b_dl)
+        b_row.addWidget(b_install)
+        b_row.addWidget(b_open_dir)
         b_row.addStretch(1)
         b_row.addWidget(b_cls)
         lay.addLayout(b_row)
 
+        def _find_cached_verified_update(res: dict[str, Any]) -> Path | None:
+            dl_url = str(res.get("download_url", "")).strip()
+            sha_expect = str(res.get("sha256", "")).strip().lower()
+            if not dl_url or len(sha_expect) != 64:
+                return None
+            fname = Path(urlparse(dl_url).path).name
+            safe_name = "".join(c for c in fname if c.isalnum() or c in ("-", "_", "."))
+            if not safe_name:
+                return None
+            cand = self.engine.store.root / "updates" / safe_name
+            if not cand.is_file():
+                return None
+            h = hashlib.sha256()
+            with open(cand, "rb") as fh:
+                for chunk in iter(lambda: fh.read(65536), b""):
+                    h.update(chunk)
+            return cand if h.hexdigest().lower() == sha_expect else None
+
+        def _set_ready_to_install(pkg_path: Path) -> None:
+            nonlocal verified_pkg_path
+            verified_pkg_path = pkg_path
+            pbar.setRange(0, 100)
+            pbar.setValue(100)
+            pbar.show()
+            status_lbl.setText(f"Verified & Ready to Install: {pkg_path.name}")
+            latest_pill.setText("Verified Ready")
+            latest_pill.setObjectName("GreenBadge")
+            latest_pill.style().unpolish(latest_pill)
+            latest_pill.style().polish(latest_pill)
+            b_dl.setText("Re-Download")
+            b_dl.setObjectName("SecondaryBtn")
+            b_dl.style().unpolish(b_dl)
+            b_dl.style().polish(b_dl)
+            b_dl.setEnabled(True)
+            b_install.show()
+            b_install.setEnabled(True)
+            b_open_dir.show()
+
         def _render_result(res: dict[str, Any]) -> None:
-            update_info.clear()
-            update_info.update(res)
+            nonlocal verified_pkg_path
+            if res is not update_info:
+                update_info.clear()
+                update_info.update(res)
             self._apply_update_check_result(res, announce=False)
             if res.get("update_available"):
-                status_lbl.setText(
-                    f"Update available: v{res['latest_version']} "
-                    f"({_format_bytes(int(res.get('size_bytes', 0)))})"
-                )
-                notes_lbl.setText(res.get("release_notes") or "No release notes provided.")
+                ver = str(res.get("latest_version", ""))
+                sz_txt = _format_bytes(int(res.get("size_bytes", 0)))
+                status_lbl.setText(f"Update available: v{ver} ({sz_txt})")
+                latest_pill.setText(f"New: v{ver}")
+                latest_pill.setObjectName("AmberBadge")
+                latest_pill.style().unpolish(latest_pill)
+                latest_pill.style().polish(latest_pill)
+                pub_raw = str(res.get("published_utc", ""))
+                chk_raw = str(res.get("checked_utc", ""))
+                meta_parts = []
+                if pub_raw:
+                    meta_parts.append(
+                        f"Published: {format_timeline_timestamp(pub_raw, self._timeline_pref)}"
+                    )
+                if chk_raw:
+                    meta_parts.append(
+                        f"Checked: {format_timeline_timestamp(chk_raw, self._timeline_pref, include_seconds=True)}"
+                    )
+                time_lbl.setText("  •  ".join(meta_parts) or tz_badge_text(self._timeline_pref))
+                notes_box.setPlainText(res.get("release_notes") or "No release notes provided.")
                 sha_edit.setText(str(res.get("sha256", "")))
-                b_dl.setEnabled(bool(res.get("download_url") and res.get("sha256")))
+                sha_edit.setCursorPosition(0)
+
+                cached = _find_cached_verified_update(res)
+                if cached is not None:
+                    _set_ready_to_install(cached)
+                else:
+                    verified_pkg_path = None
+                    pbar.hide()
+                    b_install.hide()
+                    b_open_dir.hide()
+                    b_dl.setText("Download && Verify SHA-256")
+                    b_dl.setObjectName("PrimaryBtn")
+                    b_dl.style().unpolish(b_dl)
+                    b_dl.style().polish(b_dl)
+                    b_dl.setEnabled(bool(res.get("download_url") and res.get("sha256")))
             elif res:
+                verified_pkg_path = None
+                pbar.hide()
+                b_install.hide()
+                b_open_dir.hide()
+                latest_pill.setText("Latest")
+                latest_pill.setObjectName("GreenBadge")
+                latest_pill.style().unpolish(latest_pill)
+                latest_pill.style().polish(latest_pill)
                 status_lbl.setText(f"You are running the latest version (v{APP_VERSION}).")
-                notes_lbl.setText(f"Checked UTC: {res.get('checked_utc', '')}")
+                chk_raw = str(res.get("checked_utc", ""))
+                time_lbl.setText(
+                    f"Last checked: {format_timeline_timestamp(chk_raw, self._timeline_pref, include_seconds=True)}"
+                )
+                notes_box.setPlainText(f"No newer release found for v{APP_VERSION}.")
                 sha_edit.clear()
                 b_dl.setEnabled(False)
 
@@ -3953,6 +4719,7 @@ class SecureLockerWindow(QMainWindow):
             m_url = _save_manifest_url()
             b_check.setEnabled(False)
             b_dl.setEnabled(False)
+            b_install.hide()
             status_lbl.setText("Checking GitHub release manifest...")
 
             def _done(res: dict[str, Any]) -> None:
@@ -3968,11 +4735,28 @@ class SecureLockerWindow(QMainWindow):
                     return
                 b_check.setEnabled(True)
                 status_lbl.setText(f"Update check failed: {msg}")
-                notes_lbl.clear()
+                notes_box.clear()
 
             self._spawn_job(
                 lambda: check_for_updates(APP_VERSION, manifest_url=m_url), _done, _fail
             )
+
+        def _on_install_now() -> None:
+            if verified_pkg_path is None or not verified_pkg_path.is_file():
+                QMessageBox.warning(dlg, APP_NAME, "Downloaded update file was not found.")
+                return
+            apply_verified_update(verified_pkg_path)
+            dlg.accept()
+            self._exit_application()
+
+        def _on_open_folder() -> None:
+            upd_dir = self.engine.store.root / "updates"
+            upd_dir.mkdir(parents=True, exist_ok=True)
+            if os.name == "nt":
+                if verified_pkg_path is not None and verified_pkg_path.is_file():
+                    subprocess.Popen(["explorer", "/select,", str(verified_pkg_path)])
+                else:
+                    os.startfile(str(upd_dir))
 
         def _on_download() -> None:
             dl_url = str(update_info.get("download_url", ""))
@@ -3981,13 +4765,12 @@ class SecureLockerWindow(QMainWindow):
                 return
             b_check.setEnabled(False)
             b_dl.setEnabled(False)
+            b_install.hide()
             pbar.show()
             pbar.setRange(0, 100)
             pbar.setValue(0)
             status_lbl.setText("Downloading & verifying SHA-256 checksum...")
             upd_dir = self.engine.store.root / "updates"
-
-            bridge = _ProgressBridge(dlg)
 
             def _on_prog(done_b: int, total_b: int) -> None:
                 if dlg_closed:
@@ -4003,31 +4786,33 @@ class SecureLockerWindow(QMainWindow):
                     pbar.setRange(0, 0)
                     status_lbl.setText(f"Downloading: {_format_bytes(done_b)}...")
 
-            bridge.changed.connect(_on_prog)
+            bridge = _ProgressBridge(dlg, _on_prog)
 
             def _dl_done(pkg_path: Path) -> None:
                 if dlg_closed:
                     return
-                pbar.setRange(0, 100)
-                pbar.setValue(100)
                 b_check.setEnabled(True)
-                status_lbl.setText(f"Verified SHA-256: {pkg_path.name}")
+                _set_ready_to_install(pkg_path)
+                self._push_notification(
+                    "Update Verified & Ready",
+                    f"{pkg_path.name} passed SHA-256 verification. Click Install Update Now when ready.",
+                    level="success",
+                )
                 reply = QMessageBox.question(
                     dlg,
                     APP_NAME,
-                    f"Downloaded and SHA-256 verified {pkg_path.name}.\n"
-                    "Apply update and close SecureLocker now?",
+                    f"Downloaded and SHA-256 verified {pkg_path.name}.\n\n"
+                    "Install update and close SecureLocker now?",
                 )
                 if reply == QMessageBox.StandardButton.Yes:
-                    apply_verified_update(pkg_path)
-                    dlg.accept()
-                    self._exit_application()
+                    _on_install_now()
 
             def _dl_fail(msg: str) -> None:
                 if dlg_closed:
                     return
                 pbar.hide()
                 b_check.setEnabled(True)
+                b_dl.setEnabled(True)
                 status_lbl.setText(f"Download/verification failed: {msg}")
                 self._push_notification("Update Verification Failed", msg, level="error")
 
@@ -4041,6 +4826,8 @@ class SecureLockerWindow(QMainWindow):
 
         b_check.clicked.connect(_on_check)
         b_dl.clicked.connect(_on_download)
+        b_install.clicked.connect(_on_install_now)
+        b_open_dir.clicked.connect(_on_open_folder)
         dlg.exec()
 
     def _open_shortcuts_dialog(self) -> None:
@@ -4139,6 +4926,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Allow launching a separate window instance (for tests).",
     )
+    parser.add_argument(
+        "--verify-pin-for-uninstall",
+        action="store_true",
+        help="Verify configured Application PIN before allowing uninstall (returns 0 on success).",
+    )
     args = parser.parse_args(argv)
 
     _set_windows_app_user_model_id()
@@ -4146,6 +4938,19 @@ def main(argv: list[str] | None = None) -> int:
     app.setApplicationName(APP_NAME)
     app.setApplicationVersion(APP_VERSION)
     app.setWindowIcon(render_app_icon("brand_shield"))
+
+    if args.verify_pin_for_uninstall:
+        mgr = AppLockManager(args.state_dir)
+        st = mgr.get_status()
+        if not (st.get("enabled") and st.get("require_on_delete", True)):
+            return 0
+        ok = _verify_pin_modal(
+            None,
+            mgr,
+            f"{APP_NAME} — Uninstall PIN Required",
+            f"Enter your {st['pin_length']}-digit Application PIN to authorize uninstalling {APP_NAME}:",
+        )
+        return 0 if ok else 1
 
     if not args.no_single_instance and SingleInstanceBridge.send_activation(args.target or ""):
         return 0

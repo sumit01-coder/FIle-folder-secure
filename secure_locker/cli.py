@@ -10,6 +10,7 @@ import sys
 
 sys.dont_write_bytecode = True
 
+from .app_lock import AppLockManager
 from .constants import MIN_PASSPHRASE_LEN
 from .exceptions import VaultError
 from .qr_pure import render_qr_ascii
@@ -151,6 +152,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_sc.add_argument("--start-menu", action="store_true", help="Create SecureLocker.lnk in Start Menu.")
     p_sc.add_argument("--sync-only", action="store_true", help="Only sync runtime to %%LOCALAPPDATA%%.")
 
+    p_al = sub.add_parser("app-lock", help="Manage 4-digit or 6-digit DPAPI Application Lock PIN.")
+    al_sub = p_al.add_subparsers(dest="al_action", required=True)
+    al_sub.add_parser("status", help="Show current Application Lock PIN status.")
+    p_al_set = al_sub.add_parser("set", help="Enable or change 4-digit or 6-digit Application PIN.")
+    p_al_set.add_argument("--digits", type=int, choices=(4, 6), default=4, help="PIN digit length (4 or 6).")
+    p_al_set.add_argument("--pin", default=None, help="New 4 or 6 digit PIN.")
+    p_al_set.add_argument("--current-pin", default=None, help="Current PIN if already enabled.")
+    p_al_set.add_argument("--no-launch", action="store_true", help="Do not prompt PIN when opening app.")
+    p_al_set.add_argument("--no-delete", action="store_true", help="Do not require PIN for delete/uninstall.")
+    p_al_dis = al_sub.add_parser("disable", help="Verify current PIN and disable Application Lock.")
+    p_al_dis.add_argument("--pin", default=None, help="Current PIN.")
+    p_al_ver = al_sub.add_parser("verify", help="Verify Application PIN.")
+    p_al_ver.add_argument("--pin", default=None, help="PIN to verify.")
+
     return parser
 
 
@@ -278,6 +293,36 @@ def main(argv: list[str] | None = None) -> int:
                 if args.start_menu or not args.desktop:
                     print(f"Start Menu       : {install_start_menu_shortcut(args.state_dir)}")
             return 0
+
+        if args.command == "app-lock":
+            mgr = AppLockManager(args.state_dir)
+            if args.al_action == "status":
+                print(json.dumps(mgr.get_status(), indent=2))
+                return 0
+            if args.al_action == "set":
+                cur_pin = args.current_pin
+                if mgr.is_enabled() and not cur_pin:
+                    cur_pin = getpass.getpass("Current Application PIN: ")
+                new_pin = args.pin or getpass.getpass(f"New {args.digits}-digit Application PIN: ")
+                st = mgr.configure_pin(
+                    new_pin,
+                    pin_length=args.digits,
+                    current_pin=cur_pin,
+                    require_on_launch=not args.no_launch,
+                    require_on_delete=not args.no_delete,
+                )
+                print(json.dumps(st, indent=2))
+                return 0
+            if args.al_action == "disable":
+                cur_pin = args.pin or getpass.getpass("Current Application PIN: ")
+                mgr.disable_pin(cur_pin)
+                print(json.dumps({"enabled": False}, indent=2))
+                return 0
+            if args.al_action == "verify":
+                chk_pin = args.pin or getpass.getpass("Application PIN: ")
+                mgr.verify_pin(chk_pin)
+                print(json.dumps({"verified": True}, indent=2))
+                return 0
 
     except VaultError as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)

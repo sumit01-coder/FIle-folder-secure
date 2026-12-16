@@ -107,6 +107,10 @@ PALETTES: dict[str, ThemePalette] = {
 
 def build_qss(p: ThemePalette) -> str:
     """Build cohesive QSS stylesheet matching the frosted rounded cloud-vault UI."""
+    from .icons import resolve_asset_path
+
+    chk_path = resolve_asset_path("checkbox_check.svg")
+    chk_rule = f'image: url("{chk_path.as_posix()}");' if chk_path is not None else ""
     return f"""
 QWidget {{
     font-family: "{FONT_UI}";
@@ -355,18 +359,40 @@ QComboBox QAbstractItemView {{
 QCheckBox {{
     font-size: 12px;
     color: {p.text_secondary};
-    spacing: 7px;
+    spacing: 9px;
+    padding: 2px 0px;
 }}
 QCheckBox::indicator {{
-    width: 15px;
-    height: 15px;
-    border-radius: 4px;
+    width: 17px;
+    height: 17px;
+    border-radius: 5px;
     border: 1.5px solid {p.border_strong};
     background-color: {p.bg_input};
+}}
+QCheckBox::indicator:hover {{
+    border-color: {p.accent_primary};
 }}
 QCheckBox::indicator:checked {{
     background-color: {p.accent_primary};
     border-color: {p.accent_primary};
+    {chk_rule}
+}}
+QCheckBox::indicator:checked:hover {{
+    background-color: {p.accent_primary_hover};
+    border-color: {p.accent_primary_hover};
+    {chk_rule}
+}}
+QSpinBox {{
+    background-color: {p.bg_input};
+    border: 1px solid {p.border_strong};
+    border-radius: 9px;
+    padding: 5px 10px;
+    min-height: 22px;
+    font-size: 12px;
+    color: {p.text_primary};
+}}
+QSpinBox:focus {{
+    border: 1.5px solid {p.border_focus};
 }}
 QTableWidget {{
     background-color: {p.bg_card};
@@ -393,13 +419,45 @@ QHeaderView::section {{
 }}
 QProgressBar {{
     background-color: {p.bg_card_alt};
-    border: none;
-    border-radius: 3px;
-    max-height: 5px;
+    border: 1px solid {p.border_subtle};
+    border-radius: 10px;
+    min-height: 20px;
+    max-height: 20px;
+    text-align: center;
+    font-size: 11px;
+    font-weight: 700;
+    color: {p.text_primary};
 }}
 QProgressBar::chunk {{
     background-color: {p.accent_primary};
+    border-radius: 9px;
+}}
+QProgressBar#BusyBar {{
+    background-color: {p.bg_card_alt};
+    border: none;
     border-radius: 3px;
+    min-height: 5px;
+    max-height: 5px;
+}}
+QProgressBar#BusyBar::chunk {{
+    background-color: {p.accent_primary};
+    border-radius: 3px;
+}}
+QPushButton#SuccessActionBtn {{
+    background-color: #16A34A;
+    color: #FFFFFF;
+    border: none;
+    border-radius: 9px;
+    padding: 8px 16px;
+    font-size: 12px;
+    font-weight: 700;
+}}
+QPushButton#SuccessActionBtn:hover {{
+    background-color: #15803D;
+}}
+QPushButton#SuccessActionBtn:disabled {{
+    background-color: {p.border_subtle};
+    color: {p.text_muted};
 }}
 QMessageBox, QDialog {{
     background-color: {p.bg_card};

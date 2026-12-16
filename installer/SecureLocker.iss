@@ -52,5 +52,26 @@ Root: HKCU; Subkey: "Software\Classes\SecureLocker.Container"; ValueType: string
 Root: HKCU; Subkey: "Software\Classes\SecureLocker.Container\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\securelocker.ico"",0"; Tasks: assocvlslock
 Root: HKCU; Subkey: "Software\Classes\SecureLocker.Container\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\SecureLocker.exe"" --target ""%1"""; Tasks: assocvlslock
 
+[Code]
+function InitializeUninstall(): Boolean;
+var
+  ExePath: String;
+  ResultCode: Integer;
+begin
+  Result := True;
+  ExePath := ExpandConstant('{app}\SecureLocker.exe');
+  if FileExists(ExePath) then
+  begin
+    if Exec(ExePath, '--verify-pin-for-uninstall', '', SW_SHOWNORMAL, ewWaitUntilTerminated, ResultCode) then
+    begin
+      if ResultCode <> 0 then
+      begin
+        MsgBox('Application Lock PIN verification failed or was cancelled. Uninstall aborted.', mbError, MB_OK);
+        Result := False;
+      end;
+    end;
+  end;
+end;
+
 [Run]
 Filename: "{app}\SecureLocker.exe"; Description: "{cm:LaunchProgram,SecureLocker}"; Flags: nowait postinstall skipifsilent

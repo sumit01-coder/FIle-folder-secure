@@ -222,12 +222,14 @@ file-folder-locker-project/
 │   └── build_desktop.py          # Automated .ico + PyInstaller + Inno Setup + manifest builder
 ├── docs/assets/                  # Rendered GUI showcase screenshots
 ├── secure_locker/
+│   ├── app_lock.py               # DPAPI-sealed 4/6-digit Application PIN & lockout guard
 │   ├── crypto_core.py            # Scrypt, HKDF-SHA256, AES-GCM, TOTP, recovery wrap
 │   ├── dpapi.py                  # Windows DPAPI bindings, index & 15-day backup store
 │   ├── fs_guard.py               # Windows NTFS Deny-Delete ACL guard (icacls)
 │   ├── archive.py                # Streaming tar.gz, .lockerignore, Tar-Slip & selective restore
 │   ├── vault.py                  # VaultEngine (init/lock/unlock/verify/recover/restore/purge)
-│   ├── gui.py                    # PySide6 + QtSvg UI, Menu Bar, Tray, Troubleshooter & Updater
+│   ├── time_utils.py             # Live system-synced & IST (+05:30) timeline formatting
+│   ├── gui.py                    # PySide6 + QtSvg UI, PIN Gate, Menu Bar, Tray & Updater
 │   ├── desktop_shell.py          # QLocalServer single-instance IPC & HKCU Explorer integration
 │   ├── updater.py                # HTTPS release manifest check & SHA-256 installer verifier
 │   ├── diagnostics.py            # 8-point self-diagnostics & secret-free report export
@@ -245,6 +247,7 @@ file-folder-locker-project/
     ├── test_diagnostics.py               # Troubleshooter checks, auto-fix & report export
     ├── test_desktop_shell_and_menubar.py # Menu Bar, .ico header, SingleInstance IPC, build
     ├── test_ui_responsiveness_and_bugs.py # Async QThread retention, dialogs & menu guards
+    ├── test_timeline_applock_and_updater_ux.py # Live IST/System timeline, 4/6-digit PIN & updater UX
     └── test_gui_and_shortcuts.py         # PySide6 UI, QR matrix, .lnk shortcuts, CLI
 ```
 
@@ -257,21 +260,21 @@ python -m pip install "pyinstaller>=6.0"
 python -B scripts/build_desktop.py
 ```
 
-Produces `dist/SecureLocker/SecureLocker.exe` (with embedded multi-res DIB/PNG shield icon & Windows `VERSIONINFO`), portable archive `dist/SecureLocker-Portable-v1.0.3-win64.zip`, `dist/SHA256SUMS.txt`, `dist/update-manifest.json`, and (when Inno Setup `ISCC.exe` is installed) `dist/SecureLockerSetup-v1.0.3.exe`.
+Produces `dist/SecureLocker/SecureLocker.exe` (with embedded multi-res DIB/PNG shield icon & Windows `VERSIONINFO`), portable archive `dist/SecureLocker-Portable-v1.0.4-win64.zip`, `dist/SHA256SUMS.txt`, `dist/update-manifest.json`, and (when Inno Setup `ISCC.exe` is installed) `dist/SecureLockerSetup-v1.0.4.exe`.
 
-> **Authenticode Signing & Windows SmartScreen Note:** Releases publish exact `SHA-256` checksums in `SHA256SUMS.txt` alongside full PE `VERSIONINFO` metadata. Optional CI Authenticode signing runs automatically in [release-desktop.yml](.github/workflows/release-desktop.yml) whenever repository secrets `SIGNING_PFX_BASE64` and `SIGNING_PFX_PASSWORD` are configured with a trusted Code Signing Certificate. Unsigned community builds trigger Windows Defender SmartScreen until signed by a trusted CA — always verify `Get-FileHash SecureLockerSetup-v1.0.3.exe -Algorithm SHA256` against `SHA256SUMS.txt` before choosing **More info -> Run anyway**.
+> **Authenticode Signing & Windows SmartScreen Note:** Releases publish exact `SHA-256` checksums in `SHA256SUMS.txt` alongside full PE `VERSIONINFO` metadata. Optional CI Authenticode signing runs automatically in [release-desktop.yml](.github/workflows/release-desktop.yml) whenever repository secrets `SIGNING_PFX_BASE64` and `SIGNING_PFX_PASSWORD` are configured with a trusted Code Signing Certificate. Unsigned community builds trigger Windows Defender SmartScreen until signed by a trusted CA — always verify `Get-FileHash SecureLockerSetup-v1.0.4.exe -Algorithm SHA256` against `SHA256SUMS.txt` before choosing **More info -> Run anyway**.
 
 ---
 
 ## ✅ Verification & CI/CD Guardrails
 
-Run the full adversarial security, desktop shell, and UI test suite (`35` test cases):
+Run the full adversarial security, desktop shell, and UI test suite (`40` test cases):
 
 ```powershell
 python -B -m unittest discover -s tests -p "test_*.py" -v
 ```
 
-GitHub Actions ([vault-safety.yml](.github/workflows/vault-safety.yml) and [release-desktop.yml](.github/workflows/release-desktop.yml)) runs all `35` tests on `windows-latest`, guards against committed `*.vlslock` / `LOCKED_README.txt` / `*.lnk` / `*.dpapi` / build artifacts, builds & smoke-tests `SecureLocker.exe`, and publishes tagged `v*.*.*` desktop installers with `update-manifest.json`.
+GitHub Actions ([vault-safety.yml](.github/workflows/vault-safety.yml) and [release-desktop.yml](.github/workflows/release-desktop.yml)) runs all `40` tests on `windows-latest`, guards against committed `*.vlslock` / `LOCKED_README.txt` / `*.lnk` / `*.dpapi` / build artifacts, builds & smoke-tests `SecureLocker.exe`, and publishes tagged `v*.*.*` desktop installers with `update-manifest.json`.
 
 ---
 

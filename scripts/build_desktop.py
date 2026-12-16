@@ -271,7 +271,7 @@ def build_desktop(
         "--specpath",
         str(spec_dir),
         "--add-data",
-        f"{ico_path}{os.pathsep}secure_locker/assets",
+        f"{ico_path.parent}{os.pathsep}secure_locker/assets",
         "--hidden-import",
         "PySide6.QtSvg",
         "--hidden-import",
