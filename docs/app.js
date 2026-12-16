@@ -3,9 +3,49 @@
 
   const REPO = "sumit01-coder/FIle-folder-secure";
 
-  // 1. Screenshot switcher tabs
+  // 1. Screenshot switcher tabs + full-view lightbox
   const stageImg = document.getElementById("stage-image");
   const stageCaption = document.getElementById("stage-caption");
+  const stageViewport = document.getElementById("stage-viewport");
+  const zoomBtn = document.getElementById("btn-stage-zoom");
+  const lightbox = document.getElementById("screenshot-lightbox");
+  const lightboxImg = document.getElementById("lightbox-image");
+  const lightboxTitle = document.getElementById("lightbox-title");
+  const lightboxClose = document.getElementById("btn-lightbox-close");
+
+  function openLightbox() {
+    if (!lightbox || !lightboxImg || !stageImg) return;
+    lightboxImg.src = stageImg.src;
+    lightboxImg.alt = stageImg.alt;
+    if (lightboxTitle) {
+      lightboxTitle.textContent = stageCaption ? stageCaption.textContent : stageImg.alt;
+    }
+    lightbox.hidden = false;
+    if (lightboxClose) lightboxClose.focus();
+  }
+
+  function closeLightbox() {
+    if (lightbox) lightbox.hidden = true;
+  }
+
+  if (stageViewport) {
+    stageViewport.addEventListener("click", openLightbox);
+  }
+  if (zoomBtn) {
+    zoomBtn.addEventListener("click", openLightbox);
+  }
+  if (lightboxClose) {
+    lightboxClose.addEventListener("click", closeLightbox);
+  }
+  if (lightbox) {
+    lightbox.addEventListener("click", (ev) => {
+      if (ev.target === lightbox) closeLightbox();
+    });
+  }
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && lightbox && !lightbox.hidden) closeLightbox();
+  });
+
   document.querySelectorAll(".view-tab").forEach((btn) => {
     btn.addEventListener("click", () => {
       document.querySelectorAll(".view-tab").forEach((b) => {

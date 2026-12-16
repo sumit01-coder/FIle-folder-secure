@@ -112,12 +112,21 @@
               </div>
             </div>
 
-            <div class="stage-viewport">
-              <img id="stage-image" src="assets/gui-workspace-light.png" alt="SecureLocker Light Mode Vault Workspace" width="1180" height="760" />
+            <div class="stage-viewport" id="stage-viewport" title="Click to view full-resolution screenshot">
+              <img id="stage-image" src="assets/gui-workspace-light.png" alt="SecureLocker Light Mode Vault Workspace" width="1450" height="875" />
             </div>
 
-            <div class="stage-caption" id="stage-caption">
-              Light Mode Vault Workspace — named vaults, live 30s TOTP countdown ring, and single-click lock/unlock/verify.
+            <div class="stage-caption">
+              <span id="stage-caption">Light Mode Vault Workspace — named vaults, live 30s TOTP countdown ring, and single-click lock/unlock/verify.</span>
+              <button type="button" class="stage-zoom-btn" id="btn-stage-zoom" aria-label="Expand screenshot full size">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polyline points="15 3 21 3 21 9" />
+                  <polyline points="9 21 3 21 3 15" />
+                  <line x1="21" y1="3" x2="14" y2="10" />
+                  <line x1="3" y1="21" x2="10" y2="14" />
+                </svg>
+                <span>Full View</span>
+              </button>
             </div>
           </div>
         </div>
@@ -400,6 +409,18 @@ SecureLockerSetup-v1.0.6.exe /SP- /SILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPP
       </div>
     </div>
   </footer>
+
+  <div class="lightbox" id="screenshot-lightbox" role="dialog" aria-modal="true" aria-labelledby="lightbox-title" hidden>
+    <div class="lightbox-inner">
+      <div class="lightbox-bar">
+        <span class="lightbox-title" id="lightbox-title">SecureLocker Light Mode</span>
+        <button type="button" class="lightbox-close" id="btn-lightbox-close">Close (Esc)</button>
+      </div>
+      <div class="lightbox-body">
+        <img id="lightbox-image" src="assets/gui-workspace-light.png" alt="SecureLocker full-resolution preview" />
+      </div>
+    </div>
+  </div>
 
   <script src="app.js"></script>
 </body>
