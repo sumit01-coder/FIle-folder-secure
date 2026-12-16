@@ -33,7 +33,7 @@
           </svg>
         </span>
         <span class="brand-name">SecureLocker</span>
-        <span class="version-pill" id="nav-version-badge">v1.0.7</span>
+        <span class="version-pill" id="nav-version-badge">v1.0.8</span>
       </a>
 
       <nav class="site-nav" aria-label="Primary navigation">
@@ -66,7 +66,7 @@
           </p>
 
           <div class="cta-row">
-            <a class="btn btn-primary" id="btn-download-installer" href="https://github.com/sumit01-coder/FIle-folder-secure/releases/download/v1.0.7/SecureLockerSetup-v1.0.7.exe" rel="noopener noreferrer">
+            <a class="btn btn-primary" id="btn-download-installer" href="https://github.com/sumit01-coder/FIle-folder-secure/releases/download/v1.0.8/SecureLockerSetup-v1.0.8.exe" rel="noopener noreferrer">
               <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
                 <polyline points="7 10 12 15 17 10" />
@@ -74,10 +74,10 @@
               </svg>
               <span>Download Installer (Win64)</span>
             </a>
-            <a class="btn btn-secondary" id="btn-download-zip" href="https://github.com/sumit01-coder/FIle-folder-secure/releases/download/v1.0.7/SecureLocker-Portable-v1.0.7-win64.zip" rel="noopener noreferrer">
+            <a class="btn btn-secondary" id="btn-download-zip" href="https://github.com/sumit01-coder/FIle-folder-secure/releases/download/v1.0.8/SecureLocker-Portable-v1.0.8-win64.zip" rel="noopener noreferrer">
               Portable ZIP
             </a>
-            <a class="btn btn-ghost" href="https://github.com/sumit01-coder/FIle-folder-secure/releases/tag/v1.0.7" id="link-release-tag" target="_blank" rel="noopener noreferrer">
+            <a class="btn btn-ghost" href="https://github.com/sumit01-coder/FIle-folder-secure/releases/tag/v1.0.8" id="link-release-tag" target="_blank" rel="noopener noreferrer">
               Release Notes &amp; SHA-256
             </a>
           </div>
@@ -321,7 +321,7 @@ pythonw locker_gui.pyw
 python -B -m unittest discover -s tests -p "test_*.py" -v</code></pre>
 
               <pre id="code-upgrade" hidden><code># Silent In-Place Upgrade Flags (applied automatically by SecureLocker):
-SecureLockerSetup-v1.0.7.exe /SP- /SILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS
+SecureLockerSetup-v1.0.8.exe /SP- /SILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS
 
 # All DPAPI secrets, TOTP state, App PIN, settings, and 15-day backups remain intact under:
 %LOCALAPPDATA%\SecureLocker\</code></pre>
@@ -349,28 +349,27 @@ SecureLockerSetup-v1.0.7.exe /SP- /SILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPP
         <div class="release-grid">
           <div class="release-card highlight-release">
             <div class="rel-top">
-              <span class="rel-tag" id="rel-latest-tag">v1.0.7</span>
+              <span class="rel-tag" id="rel-latest-tag">v1.0.8</span>
               <span class="rel-date" id="rel-latest-date">Latest Windows Release</span>
             </div>
-            <h3>What’s New in <span id="rel-ver-inline">v1.0.7</span></h3>
+            <h3>What’s New in <span id="rel-ver-inline">v1.0.8</span></h3>
             <ul class="changelog-list" id="live-highlights-list">
-              <li><span class="badge improved">IMPROVED</span> Slimmed desktop distribution (~37% smaller ZIP download by trimming 46+ MB of unused Qt modules).</li>
-              <li><span class="badge improved">IMPROVED</span> Automatic HTTP <code>Range</code> resume, retry recovery, and throttled progress in the in-app updater.</li>
-              <li><span class="badge security">SECURITY</span> Hardened tray/drop App Lock gates, redirect HTTPS checks, NTFS ADS blocking, and bounded IPC buffers.</li>
+              <li><span class="badge new">NEW</span> Added <strong>Remove from Vault List</strong> to row dropdown &amp; Vault menu (with Locked-vault &amp; App PIN protection).</li>
+              <li><span class="badge fixed">FIXED</span> Widened All Vaults Status column (128 px) so Unlocked pills never clip, and fixed Deleted Files &amp; Backups menu text.</li>
             </ul>
 
             <div class="artifact-meta" id="live-artifact-meta">
               <div class="meta-box">
                 <span class="meta-k">Windows Installer</span>
-                <span class="meta-v" id="installer-size">SecureLockerSetup-v1.0.7.exe</span>
+                <span class="meta-v" id="installer-size">SecureLockerSetup-v1.0.8.exe (~25.0 MB)</span>
               </div>
               <div class="meta-box">
                 <span class="meta-k">Portable Win64 ZIP</span>
-                <span class="meta-v" id="zip-size">SecureLocker-Portable-v1.0.7-win64.zip (~32.7 MB)</span>
+                <span class="meta-v" id="zip-size">SecureLocker-Portable-v1.0.8-win64.zip (~34.2 MB)</span>
               </div>
               <div class="meta-box full">
                 <span class="meta-k">Verified Installer SHA-256</span>
-                <code class="meta-sha" id="manifest-sha">Published in v1.0.7 update-manifest.json &amp; SHA256SUMS.txt</code>
+                <code class="meta-sha" id="manifest-sha">Published in v1.0.8 update-manifest.json &amp; SHA256SUMS.txt</code>
               </div>
             </div>
           </div>
@@ -379,16 +378,16 @@ SecureLockerSetup-v1.0.7.exe /SP- /SILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPP
             <h3>Release History</h3>
             <div class="history-stack">
               <div class="history-item">
+                <div class="history-ver">v1.0.7</div>
+                <p>-31.6% slimmer Windows installer (~25 MB), automatic HTTP <code>Range</code> resume, and tray/ADS security hardening.</p>
+              </div>
+              <div class="history-item">
                 <div class="history-ver">v1.0.6</div>
                 <p>Silent in-place Inno Setup upgrades, structured “What’s New” highlights, and unclipped 352 px Right Inspector.</p>
               </div>
               <div class="history-item">
                 <div class="history-ver">v1.0.5</div>
                 <p>Named per-target vault records (<code>record_id</code>) and automatic Deleted-vs-Recovered catalog cleanup.</p>
-              </div>
-              <div class="history-item">
-                <div class="history-ver">v1.0.4</div>
-                <p>Live Windows/IST timeline clock, DPAPI-sealed 4/6-digit App Lock PIN, and uninstaller PIN enforcement.</p>
               </div>
             </div>
           </div>

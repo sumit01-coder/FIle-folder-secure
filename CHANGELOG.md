@@ -1,5 +1,9 @@
 # SecureLocker Changelog
 
+## v1.0.8
+- **New:** Added **Remove from Vault List** to the row `⋮` dropdown menu and `Vault` menu bar (safely removes unlocked/unpaired entries from the Vaults list & dropdown without touching disk files, with Locked-vault protection & App PIN check).
+- **Fixed:** Widened the **All Vaults** Status column (`128 px`) so `Unlocked` and `Backup Ready` badges never clip, and fixed ampersand display in `View Deleted Files & Backups`.
+
 ## v1.0.7
 - **Improved:** Reduced desktop download & portable ZIP size by ~37% (`46+ MB` uncompressed Qt/QML/PDF/software-GL trim) without changing any UI features or runtime dependencies.
 - **Improved:** Automatic HTTP `Range` resume, retry recovery on slow/stalled connections, and throttled progress updates in the in-app updater.
