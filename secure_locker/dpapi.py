@@ -20,6 +20,7 @@ from .constants import (
     CATALOG_EXT,
     CONTAINER_EXT,
     DEFAULT_BACKUP_RETENTION_DAYS,
+    DEFAULT_UPDATE_MANIFEST_URL,
     MAX_BACKUP_RETENTION_DAYS,
     MIN_BACKUP_RETENTION_DAYS,
     SETTINGS_FILE_NAME,
@@ -721,6 +722,11 @@ class VaultStateStore:
             "backup_retention_days": DEFAULT_BACKUP_RETENTION_DAYS,
             "protect_backup_snapshots": True,
             "secondary_backup_dir": "",
+            "minimize_to_tray": False,
+            "auto_check_updates": False,
+            "update_manifest_url": DEFAULT_UPDATE_MANIFEST_URL,
+            "last_update_check_epoch": 0.0,
+            "theme": "light",
         }
         if not self.settings_path.is_file():
             return defaults

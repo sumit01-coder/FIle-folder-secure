@@ -66,7 +66,8 @@ Built with **PySide6 (`Qt 6`) + `QtSvg`** and custom HiDPI Lucide-style vector i
 | **Tar-Slip & Link Immunity** | Blocks `../`, absolute/UNC/drive paths, Windows reserved device names (`CON`, `NUL`, `COM1`..`LPT9`), symlinks, hardlinks, and device nodes before writing a single byte on unlock. |
 | **Disaster Recovery (`recover`)** | One-time `256`-bit `SLK-REC-...` Emergency Recovery Key wraps `vault_pepper` inside the container header so a lost phone or wiped Windows profile can re-pair 2FA without losing files. |
 | **NTFS Delete-Guard & 15-Day Backups** | Applies Windows NTFS `Deny (DE,DC)` + read-only ACLs (`icacls`) to protect both `.vlslock` targets and timestamped 15-day encrypted backup snapshots under `%LOCALAPPDATA%\SecureLocker\backups\` (plus optional secondary mirror folder). Detects **exact deleted files** via DPAPI-sealed file catalogs so users can restore selected deleted files or 100% of a vault within 15 days (`deleted`, `backups`, `restore-backup`). |
-| **1-Click Windows Integration** | Syncs standalone runtime to `%LOCALAPPDATA%\SecureLocker\app\` (`sys.dont_write_bytecode = True`) and creates zero-console `pythonw.exe` `.lnk` shortcuts on Desktop, Start Menu, and inside locked folders. |
+| **1-Click Windows Integration** | Syncs standalone runtime to `%LOCALAPPDATA%\SecureLocker\app\` (`sys.dont_write_bytecode = True`) and creates `.lnk` shortcuts with custom multi-res `.ico` icons, optional System Tray minimize, Single-Instance target forwarding, and opt-in `HKCU` `.vlslock` Explorer integration. |
+| **Desktop Menu Bar, Updater & Troubleshooter** | Themed `File / Vault / View / Tools / Help` menu bar, HTTPS + `SHA-256`-verified application updater (`updater.py`), 8-point non-destructive system troubleshooter (`diagnostics.py`) with sanitized JSON report export, and PyInstaller + Inno Setup desktop packaging. |
 
 ---
 
@@ -213,39 +214,61 @@ file-folder-locker-project/
 ├── requirements.txt              # cryptography>=46.0.0, PySide6>=6.5.0
 ├── LICENSE                       # MIT License
 ├── .github/workflows/
-│   └── vault-safety.yml          # CI tests + forbidden artifact guard
+│   ├── vault-safety.yml          # CI tests, artifact guard & PyInstaller .exe smoke build
+│   └── release-desktop.yml       # Tag-driven Release (.exe, Inno Setup, SHA256, update-manifest)
+├── installer/
+│   └── SecureLocker.iss          # Per-user Inno Setup Windows installer script
+├── scripts/
+│   └── build_desktop.py          # Automated .ico + PyInstaller + Inno Setup + manifest builder
 ├── docs/assets/                  # Rendered GUI showcase screenshots
 ├── secure_locker/
 │   ├── crypto_core.py            # Scrypt, HKDF-SHA256, AES-GCM, TOTP, recovery wrap
-│   ├── dpapi.py                  # Windows DPAPI ctypes bindings & atomic state store
+│   ├── dpapi.py                  # Windows DPAPI bindings, index & 15-day backup store
 │   ├── fs_guard.py               # Windows NTFS Deny-Delete ACL guard (icacls)
-│   ├── archive.py                # Streaming tar.gz, .lockerignore, Tar-Slip defense
-│   ├── vault.py                  # VaultEngine orchestrating init/lock/unlock/verify/recover
-│   ├── gui.py                    # PySide6 + QtSvg desktop UI & worker threads
-│   ├── icons.py                  # Open-source Lucide-style SVG icon renderer
-│   ├── theme.py                  # Light/Dark QSS design tokens & dialog styling
+│   ├── archive.py                # Streaming tar.gz, .lockerignore, Tar-Slip & selective restore
+│   ├── vault.py                  # VaultEngine (init/lock/unlock/verify/recover/restore/purge)
+│   ├── gui.py                    # PySide6 + QtSvg UI, Menu Bar, Tray, Troubleshooter & Updater
+│   ├── desktop_shell.py          # QLocalServer single-instance IPC & HKCU Explorer integration
+│   ├── updater.py                # HTTPS release manifest check & SHA-256 installer verifier
+│   ├── diagnostics.py            # 8-point self-diagnostics & secret-free report export
+│   ├── icons.py                  # Lucide-style SVG renderer & multi-res .ico generator
+│   ├── theme.py                  # Light/Dark QSS design tokens & menu bar styling
 │   ├── qr_pure.py                # Zero-dependency pure-Python QR encoder (ISO 18004)
 │   ├── shortcuts.py              # Windows .lnk WScript.Shell & AppData runtime sync
 │   └── cli.py                    # CLI subcommands
 └── tests/
-    ├── test_crypto_and_dpapi.py  # DPAPI tamper, TOTP replay, lockout, bit-flip tests
-    ├── test_vault_operations.py  # Folder/.git/read-only, .lockerignore, Tar-Slip, recovery
-    ├── test_delete_protection.py # NTFS Delete-Guard ACL & Shadow Backup restore tests
-    ├── test_backup_retention.py  # 15-day retention, deleted-file diff, selective restore, mirror
-    └── test_gui_and_shortcuts.py # PySide6 UI, QR matrix, .lnk shortcuts, CLI round-trip
+    ├── test_crypto_and_dpapi.py          # DPAPI tamper, TOTP replay, lockout, bit-flip
+    ├── test_vault_operations.py          # Folder/.git/read-only, .lockerignore, Tar-Slip
+    ├── test_delete_protection.py         # NTFS Delete-Guard ACL & Shadow Backup restore
+    ├── test_backup_retention.py          # 15-day retention, deleted-file diff, selective restore
+    ├── test_updater.py                   # Manifest SemVer & SHA-256 update tamper checks
+    ├── test_diagnostics.py               # Troubleshooter checks, auto-fix & report export
+    ├── test_desktop_shell_and_menubar.py # Menu Bar, .ico header, SingleInstance IPC, build
+    └── test_gui_and_shortcuts.py         # PySide6 UI, QR matrix, .lnk shortcuts, CLI
 ```
+
+---
+
+## 📦 Building the Standalone Desktop Application
+
+```powershell
+python -m pip install "pyinstaller>=6.0"
+python -B scripts/build_desktop.py
+```
+
+Produces `dist/SecureLocker/SecureLocker.exe`, portable archive `dist/SecureLocker-Portable-v1.0.0-win64.zip`, `dist/SHA256SUMS.txt`, `dist/update-manifest.json`, and (when Inno Setup `ISCC.exe` is installed) `dist/SecureLockerSetup-v1.0.0.exe`.
 
 ---
 
 ## ✅ Verification & CI/CD Guardrails
 
-Run the full adversarial security and UI test suite (`22` test cases):
+Run the full adversarial security, desktop shell, and UI test suite (`29` test cases):
 
 ```powershell
 python -B -m unittest discover -s tests -p "test_*.py" -v
 ```
 
-GitHub Actions ([vault-safety.yml](.github/workflows/vault-safety.yml)) runs all tests on `windows-latest` and verifies no `*.vlslock`, `LOCKED_README.txt`, `*.lnk`, or `*.dpapi` artifacts are ever committed to Git.
+GitHub Actions ([vault-safety.yml](.github/workflows/vault-safety.yml) and [release-desktop.yml](.github/workflows/release-desktop.yml)) runs all `29` tests on `windows-latest`, guards against committed `*.vlslock` / `LOCKED_README.txt` / `*.lnk` / `*.dpapi` / build artifacts, builds & smoke-tests `SecureLocker.exe`, and publishes tagged `v*.*.*` desktop installers with `update-manifest.json`.
 
 ---
 

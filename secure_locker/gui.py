@@ -6,14 +6,30 @@ import argparse
 from datetime import datetime
 import os
 from pathlib import Path
+import platform
 import subprocess
 import sys
+import time
 from typing import Any, Callable
 
 sys.dont_write_bytecode = True
 
+import cryptography
+from PySide6 import __version__ as PYSIDE_VERSION
 from PySide6.QtCore import QObject, QRectF, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QColor, QDragEnterEvent, QDropEvent, QFont, QImage, QKeySequence, QPainter, QPen, QPixmap, QShortcut
+from PySide6.QtGui import (
+    QAction,
+    QCloseEvent,
+    QColor,
+    QDragEnterEvent,
+    QDropEvent,
+    QFont,
+    QImage,
+    QKeySequence,
+    QPainter,
+    QPen,
+    QPixmap,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -37,6 +53,7 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QSpinBox,
     QStackedWidget,
+    QSystemTrayIcon,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -45,14 +62,25 @@ from PySide6.QtWidgets import (
 
 from .constants import (
     APP_NAME,
+    APP_VERSION,
     CONTAINER_EXT,
     DEFAULT_BACKUP_RETENTION_DAYS,
+    DEFAULT_UPDATE_MANIFEST_URL,
+    GITHUB_REPO,
     MAX_BACKUP_RETENTION_DAYS,
     MIN_BACKUP_RETENTION_DAYS,
     MIN_PASSPHRASE_LEN,
     TOTP_PERIOD,
 )
 from .crypto_core import assess_passphrase_strength, totp_seconds_remaining
+from .desktop_shell import (
+    SingleInstanceBridge,
+    is_explorer_integration_enabled,
+    register_explorer_integration,
+    unregister_explorer_integration,
+)
+from .diagnostics import apply_diagnostic_fix, export_diagnostic_report, run_diagnostics
+from .dpapi import VaultStateStore
 from .icons import render_svg_icon, render_svg_pixmap
 from .qr_pure import generate_qr_matrix
 from .shortcuts import (
@@ -61,6 +89,7 @@ from .shortcuts import (
     sync_runtime_to_appdata,
 )
 from .theme import FONT_MONO, PALETTES, ThemePalette, build_qss
+from .updater import check_for_updates, download_and_verify_update, launch_verified_installer
 from .vault import PendingPairing, PendingRecovery, VaultEngine
 
 
@@ -325,14 +354,18 @@ class SecureLockerWindow(QMainWindow):
         self._thread: QThread | None = None
         self._worker: _Worker | None = None
         self._shadows: list[QGraphicsDropShadowEffect] = []
+        self._force_exit = False
+        self.tray_icon: QSystemTrayIcon | None = None
 
-        self.setWindowTitle(f"{APP_NAME} — Quick File & Folder Vault")
+        self.setWindowTitle(f"{APP_NAME} v{APP_VERSION} — Quick File & Folder Vault")
         self.setWindowIcon(render_svg_icon("brand_shield", 32))
-        self.resize(1160, 700)
-        self.setMinimumSize(1020, 635)
+        self.resize(1160, 720)
+        self.setMinimumSize(1020, 650)
         self.setAcceptDrops(True)
 
         self._build_ui()
+        self._build_menubar()
+        self._build_tray()
         self._setup_shortcuts()
         self._apply_theme()
         self._refresh_vaults()
@@ -1345,12 +1378,26 @@ class SecureLockerWindow(QMainWindow):
         mir_row.addWidget(btn_mir_clr)
         lay.addLayout(mir_row)
 
+        self.chk_minimize_tray = QCheckBox(
+            "Minimize to Windows System Tray when closing window"
+        )
+        self.chk_minimize_tray.setChecked(bool(settings.get("minimize_to_tray", False)))
+        lay.addWidget(self.chk_minimize_tray)
+
+        self.chk_auto_updates = QCheckBox(
+            "Automatically check for signed updates on startup (once per 24 hours)"
+        )
+        self.chk_auto_updates.setChecked(bool(settings.get("auto_check_updates", False)))
+        lay.addWidget(self.chk_auto_updates)
+
         # Connect persistence signals after all widgets exist
         self.chk_delete_guard.toggled.connect(self._save_protection_settings)
         self.chk_shadow_backup.toggled.connect(self._save_protection_settings)
         self.chk_keep_backup.toggled.connect(self._save_protection_settings)
         self.chk_protect_backups.toggled.connect(self._save_protection_settings)
         self.spin_retention_days.valueChanged.connect(lambda _v: self._save_protection_settings())
+        self.chk_minimize_tray.toggled.connect(self._save_protection_settings)
+        self.chk_auto_updates.toggled.connect(self._save_protection_settings)
 
         row = QHBoxLayout()
         b1 = QPushButton("Pin Desktop Shortcut")
@@ -1362,9 +1409,13 @@ class SecureLockerWindow(QMainWindow):
         b3 = QPushButton("Sync Runtime to AppData")
         b3.setObjectName("SecondaryBtn")
         b3.clicked.connect(self._on_sync_app)
+        b4 = QPushButton("Run Troubleshooter")
+        b4.setObjectName("SecondaryBtn")
+        b4.clicked.connect(self._open_troubleshooter_dialog)
         row.addWidget(b1)
         row.addWidget(b2)
         row.addWidget(b3)
+        row.addWidget(b4)
         row.addStretch(1)
         lay.addLayout(row)
         lay.addStretch(1)
@@ -1578,17 +1629,243 @@ class SecureLockerWindow(QMainWindow):
         f_lay.addWidget(hints)
         return self.footer_card
 
-    def _setup_shortcuts(self) -> None:
-        QShortcut(QKeySequence("Ctrl+1"), self, activated=lambda: self._navigate("workspace"))
-        QShortcut(QKeySequence("Ctrl+2"), self, activated=lambda: self._navigate("pair"))
-        QShortcut(QKeySequence("Ctrl+,"), self, activated=lambda: self._navigate("settings"))
-        QShortcut(
-            QKeySequence("Ctrl+T"),
-            self,
-            activated=lambda: self._set_theme(
-                "dark" if self.palette.name == "light" else "light"
-            ),
+    def _build_menubar(self) -> None:
+        mb = self.menuBar()
+        mb.clear()
+
+        # File Menu
+        m_file = mb.addMenu("&File")
+        act_lock_file = QAction("Lock File...", self)
+        act_lock_file.setShortcut(QKeySequence("Ctrl+O"))
+        act_lock_file.triggered.connect(self._browse_file)
+        m_file.addAction(act_lock_file)
+
+        act_lock_folder = QAction("Lock Folder...", self)
+        act_lock_folder.setShortcut(QKeySequence("Ctrl+Shift+O"))
+        act_lock_folder.triggered.connect(self._browse_folder)
+        m_file.addAction(act_lock_folder)
+
+        act_open_vault = QAction("Open Container (.vlslock)...", self)
+        act_open_vault.setShortcut(QKeySequence("Ctrl+U"))
+        act_open_vault.triggered.connect(self._browse_vault)
+        m_file.addAction(act_open_vault)
+
+        act_restore_15d = QAction("Restore from 15-Day Backup...", self)
+        act_restore_15d.triggered.connect(lambda: self._navigate("backups"))
+        m_file.addAction(act_restore_15d)
+
+        m_file.addSeparator()
+
+        act_sync = QAction("Sync AppData Runtime", self)
+        act_sync.triggered.connect(self._on_sync_app)
+        m_file.addAction(act_sync)
+
+        act_export_diag = QAction("Export Diagnostic Report...", self)
+        act_export_diag.triggered.connect(self._export_diagnostics_action)
+        m_file.addAction(act_export_diag)
+
+        m_file.addSeparator()
+
+        act_exit = QAction("Exit", self)
+        act_exit.setShortcut(QKeySequence("Alt+F4"))
+        act_exit.triggered.connect(self._exit_application)
+        m_file.addAction(act_exit)
+
+        # Vault Menu
+        m_vault = mb.addMenu("&Vault")
+        act_pair = QAction("Pair New 2FA Identity...", self)
+        act_pair.setShortcut(QKeySequence("Ctrl+2"))
+        act_pair.triggered.connect(lambda: self._navigate("pair"))
+        m_vault.addAction(act_pair)
+
+        act_verify = QAction("Verify Selected Container Integrity", self)
+        act_verify.triggered.connect(self._on_verify)
+        m_vault.addAction(act_verify)
+
+        act_recover = QAction("Recover Vault (SLK-REC-...)...", self)
+        act_recover.triggered.connect(lambda: self._navigate("recovery"))
+        m_vault.addAction(act_recover)
+
+        m_vault.addSeparator()
+
+        act_deleted = QAction("Deleted Files & Backups (15d)", self)
+        act_deleted.setShortcut(QKeySequence("Ctrl+D"))
+        act_deleted.triggered.connect(lambda: self._navigate("backups"))
+        m_vault.addAction(act_deleted)
+
+        act_prune = QAction("Prune Expired Backups (>15d)", self)
+        act_prune.triggered.connect(self._prune_expired_action)
+        m_vault.addAction(act_prune)
+
+        act_open_state = QAction("Open %LOCALAPPDATA% Vault State Folder", self)
+        act_open_state.triggered.connect(self._open_state_folder)
+        m_vault.addAction(act_open_state)
+
+        # View Menu
+        m_view = mb.addMenu("&View")
+        act_ws = QAction("Vault Workspace", self)
+        act_ws.setShortcut(QKeySequence("Ctrl+1"))
+        act_ws.triggered.connect(lambda: self._navigate("workspace"))
+        m_view.addAction(act_ws)
+
+        act_all = QAction("All Vaults", self)
+        act_all.triggered.connect(lambda: self._navigate("vaults"))
+        m_view.addAction(act_all)
+
+        act_act = QAction("Activity Log", self)
+        act_act.triggered.connect(lambda: self._navigate("activity"))
+        m_view.addAction(act_act)
+
+        act_set = QAction("Settings", self)
+        act_set.setShortcut(QKeySequence("Ctrl+,"))
+        act_set.triggered.connect(lambda: self._navigate("settings"))
+        m_view.addAction(act_set)
+
+        m_view.addSeparator()
+
+        act_theme = QAction("Toggle Light / Dark Theme", self)
+        act_theme.setShortcut(QKeySequence("Ctrl+T"))
+        act_theme.triggered.connect(
+            lambda: self._set_theme("dark" if self.palette.name == "light" else "light")
         )
+        m_view.addAction(act_theme)
+
+        self.act_minimize_tray = QAction("Minimize to System Tray on Close", self)
+        self.act_minimize_tray.setCheckable(True)
+        self.act_minimize_tray.setChecked(self.chk_minimize_tray.isChecked())
+        self.act_minimize_tray.toggled.connect(self.chk_minimize_tray.setChecked)
+        m_view.addAction(self.act_minimize_tray)
+
+        act_reset_win = QAction("Reset Window Size", self)
+        act_reset_win.triggered.connect(lambda: self.resize(1160, 720))
+        m_view.addAction(act_reset_win)
+
+        # Tools Menu
+        m_tools = mb.addMenu("&Tools")
+        act_diag = QAction("Run Troubleshooter & Diagnostics...", self)
+        act_diag.setShortcut(QKeySequence("Ctrl+Shift+D"))
+        act_diag.triggered.connect(self._open_troubleshooter_dialog)
+        m_tools.addAction(act_diag)
+
+        act_audit = QAction("Audit Backup Integrity (SHA-256)", self)
+        act_audit.triggered.connect(self._audit_backups_action)
+        m_tools.addAction(act_audit)
+
+        m_tools.addSeparator()
+
+        act_pin = QAction("Pin Desktop Shortcut", self)
+        act_pin.triggered.connect(self._on_pin_desktop)
+        m_tools.addAction(act_pin)
+
+        act_sm = QAction("Add Start Menu Shortcut", self)
+        act_sm.triggered.connect(self._on_add_start_menu)
+        m_tools.addAction(act_sm)
+
+        act_exp = QAction("Explorer Integration (.vlslock & Context Menu)...", self)
+        act_exp.triggered.connect(self._open_explorer_dialog)
+        m_tools.addAction(act_exp)
+
+        # Help Menu
+        m_help = mb.addMenu("&Help")
+        act_guide = QAction("Step-by-Step User Guide", self)
+        act_guide.setShortcut(QKeySequence("F1"))
+        act_guide.triggered.connect(lambda: self._navigate("guide"))
+        m_help.addAction(act_guide)
+
+        act_keys = QAction("Keyboard Shortcuts Reference...", self)
+        act_keys.triggered.connect(self._open_shortcuts_dialog)
+        m_help.addAction(act_keys)
+
+        m_help.addSeparator()
+
+        act_upd = QAction("Check for Application Updates...", self)
+        act_upd.triggered.connect(self._open_updates_dialog)
+        m_help.addAction(act_upd)
+
+        act_notes = QAction("Release Notes / What's New...", self)
+        act_notes.triggered.connect(self._open_release_notes_dialog)
+        m_help.addAction(act_notes)
+
+        m_help.addSeparator()
+
+        act_about = QAction(f"About {APP_NAME}...", self)
+        act_about.triggered.connect(self._open_about_dialog)
+        m_help.addAction(act_about)
+
+        self._menus = {
+            "File": m_file,
+            "Vault": m_vault,
+            "View": m_view,
+            "Tools": m_tools,
+            "Help": m_help,
+        }
+
+    def _build_tray(self) -> None:
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        tray = QSystemTrayIcon(render_svg_icon("brand_shield", 32), self)
+        tray.setToolTip(f"{APP_NAME} v{APP_VERSION} — Ready")
+
+        t_menu = QMenu()
+        a_open = t_menu.addAction("Open SecureLocker")
+        a_open.triggered.connect(self._restore_from_tray)
+        a_del = t_menu.addAction("Deleted Files & Backups (15d)")
+        a_del.triggered.connect(lambda: (self._restore_from_tray(), self._navigate("backups")))
+        t_menu.addSeparator()
+        a_upd = t_menu.addAction("Check for Updates...")
+        a_upd.triggered.connect(lambda: (self._restore_from_tray(), self._open_updates_dialog()))
+        a_diag = t_menu.addAction("Run Troubleshooter...")
+        a_diag.triggered.connect(
+            lambda: (self._restore_from_tray(), self._open_troubleshooter_dialog())
+        )
+        t_menu.addSeparator()
+        a_quit = t_menu.addAction("Exit SecureLocker")
+        a_quit.triggered.connect(self._exit_application)
+
+        tray.setContextMenu(t_menu)
+        tray.activated.connect(
+            lambda reason: self._restore_from_tray()
+            if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick)
+            else None
+        )
+        tray.show()
+        self.tray_icon = tray
+
+    def _restore_from_tray(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def _exit_application(self) -> None:
+        self._force_exit = True
+        if self.tray_icon is not None:
+            self.tray_icon.hide()
+        self.close()
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if (
+            not self._force_exit
+            and self.tray_icon is not None
+            and self.chk_minimize_tray.isChecked()
+        ):
+            event.ignore()
+            self.hide()
+            self.tray_icon.showMessage(
+                APP_NAME,
+                "Running in System Tray to monitor 15-day backup retention.",
+                QSystemTrayIcon.MessageIcon.Information,
+                2500,
+            )
+            return
+        if hasattr(self, "_timer") and self._timer.isActive():
+            self._timer.stop()
+        if self.tray_icon is not None:
+            self.tray_icon.hide()
+        super().closeEvent(event)
+
+    def _setup_shortcuts(self) -> None:
+        # Shortcuts are bound directly on Menu Bar QActions to avoid ambiguous duplicates.
+        pass
 
     # ---- Drag & Drop on Window ----
 
@@ -1608,6 +1885,10 @@ class SecureLockerWindow(QMainWindow):
     def _set_theme(self, name: str) -> None:
         self.palette = PALETTES[name]
         self._apply_theme()
+        cfg = self.engine.store.load_settings()
+        if cfg.get("theme") != name:
+            cfg["theme"] = name
+            self.engine.store.save_settings(cfg)
 
     def _apply_theme(self) -> None:
         p = self.palette
@@ -1814,6 +2095,13 @@ class SecureLockerWindow(QMainWindow):
         self.sec_verified_lbl.setText(
             f"Verified: {_format_modified(latest_ver)}" if latest_ver else "Local DPAPI sealed"
         )
+        if self.tray_icon is not None:
+            tip = (
+                f"{APP_NAME} v{APP_VERSION} — {del_count} deleted file(s) recoverable"
+                if del_count > 0
+                else f"{APP_NAME} v{APP_VERSION} — Ready ({total} vault(s))"
+            )
+            self.tray_icon.setToolTip(tip)
         self._populate_table()
         self._populate_backups_views()
 
@@ -2558,7 +2846,13 @@ class SecureLockerWindow(QMainWindow):
         self._run_bg(_do, _done, "Authenticating 2FA and removing NTFS Delete-Guard...")
 
     def _save_protection_settings(self) -> None:
-        self.engine.store.save_settings(
+        existing = self.engine.store.load_settings()
+        min_tray = self.chk_minimize_tray.isChecked()
+        if hasattr(self, "act_minimize_tray") and self.act_minimize_tray.isChecked() != min_tray:
+            self.act_minimize_tray.blockSignals(True)
+            self.act_minimize_tray.setChecked(min_tray)
+            self.act_minimize_tray.blockSignals(False)
+        existing.update(
             {
                 "enable_delete_guard": self.chk_delete_guard.isChecked(),
                 "enable_shadow_backup": self.chk_shadow_backup.isChecked(),
@@ -2566,9 +2860,13 @@ class SecureLockerWindow(QMainWindow):
                 "protect_backup_snapshots": self.chk_protect_backups.isChecked(),
                 "backup_retention_days": int(self.spin_retention_days.value()),
                 "secondary_backup_dir": self.mirror_dir_edit.text().strip(),
+                "minimize_to_tray": min_tray,
+                "auto_check_updates": self.chk_auto_updates.isChecked(),
+                "theme": self.palette.name,
             }
         )
-        self._set_footer("Saved protection & 15-day backup settings.")
+        self.engine.store.save_settings(existing)
+        self._set_footer("Saved protection, backup & desktop settings.")
 
     def _choose_mirror_dir(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "Select Secondary Mirror Folder")
@@ -2823,6 +3121,448 @@ class SecureLockerWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.critical(self, APP_NAME, str(exc))
 
+    # ---- Desktop Menu Bar Actions & Dialogs ----
+
+    def _open_state_folder(self) -> None:
+        root = self.engine.store.root
+        root.mkdir(parents=True, exist_ok=True)
+        if os.name == "nt":
+            subprocess.Popen(["explorer", str(root.resolve())])
+
+    def _prune_expired_action(self) -> None:
+        removed = self.engine.prune_backups()
+        self._refresh_vaults()
+        self._set_footer(f"Pruned {len(removed)} expired backup snapshot(s).")
+        QMessageBox.information(
+            self, APP_NAME, f"Pruned {len(removed)} expired 15-day backup snapshot(s)."
+        )
+
+    def _audit_backups_action(self) -> None:
+        report = run_diagnostics(self.engine)
+        chk = next((c for c in report["checks"] if c["key"] == "backup_integrity"), None)
+        msg = f"{chk['summary']}\n\n{chk['detail']}" if chk else "No backup check data."
+        if chk and chk["status"] == "fail":
+            QMessageBox.warning(self, f"{APP_NAME} — Backup Audit", msg)
+        else:
+            QMessageBox.information(self, f"{APP_NAME} — Backup Audit", msg)
+
+    def _export_diagnostics_action(self, report: dict[str, Any] | None = None) -> None:
+        default_name = f"securelocker-diagnostics-{datetime.now().strftime('%Y%m%d-%H%M%S')}.json"
+        out_path, _ = QFileDialog.getSaveFileName(
+            self, "Export Sanitized Diagnostic Report", str(Path.home() / default_name), "JSON (*.json)"
+        )
+        if not out_path:
+            return
+        rep = report or run_diagnostics(self.engine)
+        export_diagnostic_report(rep, Path(out_path))
+        self._set_footer(f"Exported sanitized diagnostics to {out_path}")
+        QMessageBox.information(
+            self, APP_NAME, f"Diagnostic report saved (passphrases & secrets excluded):\n{out_path}"
+        )
+
+    def _open_troubleshooter_dialog(self) -> None:
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"{APP_NAME} — Troubleshooter & Health Diagnostics")
+        dlg.resize(650, 520)
+        lay = QVBoxLayout(dlg)
+        lay.setSpacing(10)
+
+        hdr = QLabel("Non-destructive 8-point system, DPAPI, 2FA clock, ACL & backup audit (zero secrets logged):")
+        hdr.setWordWrap(True)
+        lay.addWidget(hdr)
+
+        summary_lbl = QLabel("")
+        summary_lbl.setStyleSheet("font-weight: 700; font-size: 12.5px;")
+        lay.addWidget(summary_lbl)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        list_host = QWidget()
+        list_lay = QVBoxLayout(list_host)
+        list_lay.setContentsMargins(0, 2, 6, 2)
+        list_lay.setSpacing(8)
+        scroll.setWidget(list_host)
+        lay.addWidget(scroll, 1)
+
+        latest_report: dict[str, Any] = {}
+
+        def _populate() -> None:
+            nonlocal latest_report
+            while list_lay.count():
+                item = list_lay.takeAt(0)
+                if item.widget():
+                    item.widget().deleteLater()
+            latest_report = run_diagnostics(self.engine)
+            cnt = latest_report["counts"]
+            summary_lbl.setText(
+                f"Results: {cnt['pass']} Passed  |  {cnt['warn']} Warning(s)  |  {cnt['fail']} Failed"
+            )
+            p = self.palette
+            for chk in latest_report["checks"]:
+                card = QFrame()
+                card.setObjectName("SurfaceCard")
+                cl = QVBoxLayout(card)
+                cl.setContentsMargins(12, 9, 12, 9)
+                cl.setSpacing(4)
+
+                top = QHBoxLayout()
+                st = chk["status"]
+                pill = QLabel(st.upper())
+                pill.setFixedWidth(54)
+                pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                if st == "pass":
+                    bg, fg = p.green_pill_bg, p.green_pill_fg
+                elif st == "warn":
+                    bg, fg = p.amber_pill_bg, p.amber_pill_fg
+                else:
+                    bg, fg = p.red_pill_bg, p.red_pill_fg
+                pill.setStyleSheet(
+                    f"background-color: {bg}; color: {fg}; border-radius: 7px; "
+                    "padding: 2px 6px; font-size: 10.5px; font-weight: 700;"
+                )
+                title_l = QLabel(f"{chk['title']} — {chk['summary']}")
+                title_l.setStyleSheet("font-weight: 700; font-size: 12px;")
+                top.addWidget(pill)
+                top.addWidget(title_l, 1)
+
+                fix_act = chk.get("fix_action", "")
+                if fix_act:
+                    fix_txt = (
+                        "Open Folder"
+                        if fix_act == "open_state_dir"
+                        else ("Prune Now" if fix_act == "prune_backups" else "Sync Now")
+                    )
+                    b_fix = QPushButton(fix_txt)
+                    b_fix.setObjectName("SmallPillBtn")
+                    b_fix.clicked.connect(
+                        lambda _chk=False, act=fix_act: _run_fix(act)
+                    )
+                    top.addWidget(b_fix)
+                cl.addLayout(top)
+
+                det = QLabel(chk["detail"])
+                det.setObjectName("MutedLabel")
+                det.setWordWrap(True)
+                cl.addWidget(det)
+                list_lay.addWidget(card)
+            list_lay.addStretch(1)
+
+        def _run_fix(action_name: str) -> None:
+            if action_name == "open_state_dir":
+                self._open_state_folder()
+                return
+            msg = apply_diagnostic_fix(self.engine, action_name)
+            self._refresh_vaults()
+            _populate()
+            self._set_footer(msg)
+
+        btns = QHBoxLayout()
+        b_rerun = QPushButton("Re-Run Checks")
+        b_rerun.setObjectName("PrimaryBtn")
+        b_rerun.clicked.connect(_populate)
+        b_exp = QPushButton("Export Report (No Secrets)")
+        b_exp.setObjectName("SecondaryBtn")
+        b_exp.clicked.connect(lambda: self._export_diagnostics_action(latest_report))
+        b_cls = QPushButton("Close")
+        b_cls.setObjectName("SecondaryBtn")
+        b_cls.clicked.connect(dlg.accept)
+        btns.addWidget(b_rerun)
+        btns.addWidget(b_exp)
+        btns.addStretch(1)
+        btns.addWidget(b_cls)
+        lay.addLayout(btns)
+
+        _populate()
+        dlg.exec()
+
+    def _open_explorer_dialog(self) -> None:
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Windows Explorer & .vlslock Integration")
+        dlg.setMinimumWidth(460)
+        lay = QVBoxLayout(dlg)
+        lay.setSpacing(10)
+
+        st_lbl = QLabel("")
+        st_lbl.setWordWrap(True)
+        lay.addWidget(st_lbl)
+
+        desc = QLabel(
+            "Registers per-user keys under HKEY_CURRENT_USER\\Software\\Classes (no UAC Admin prompt):\n"
+            "• Double-clicking any .vlslock file opens it in SecureLocker\n"
+            "• Right-clicking files or folders adds 'Open in SecureLocker'"
+        )
+        desc.setObjectName("MutedLabel")
+        desc.setWordWrap(True)
+        lay.addWidget(desc)
+
+        def _refresh_status() -> None:
+            enabled = is_explorer_integration_enabled()
+            st_lbl.setText(
+                "Current Status: ENABLED (per-user HKCU)"
+                if enabled
+                else "Current Status: NOT CONFIGURED"
+            )
+            b_en.setEnabled(not enabled and os.name == "nt")
+            b_dis.setEnabled(enabled and os.name == "nt")
+
+        row = QHBoxLayout()
+        b_en = QPushButton("Enable Explorer Integration")
+        b_en.setObjectName("PrimaryBtn")
+        b_dis = QPushButton("Remove Explorer Entries")
+        b_dis.setObjectName("SecondaryBtn")
+        b_cls = QPushButton("Close")
+        b_cls.setObjectName("SecondaryBtn")
+
+        def _do_enable() -> None:
+            register_explorer_integration()
+            _refresh_status()
+            self._set_footer("Registered .vlslock association & Explorer menu in HKCU.")
+
+        def _do_disable() -> None:
+            unregister_explorer_integration()
+            _refresh_status()
+            self._set_footer("Removed SecureLocker HKCU Explorer entries.")
+
+        b_en.clicked.connect(_do_enable)
+        b_dis.clicked.connect(_do_disable)
+        b_cls.clicked.connect(dlg.accept)
+        row.addWidget(b_en)
+        row.addWidget(b_dis)
+        row.addStretch(1)
+        row.addWidget(b_cls)
+        lay.addLayout(row)
+        _refresh_status()
+        dlg.exec()
+
+    def _open_updates_dialog(self) -> None:
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"{APP_NAME} — Check for Application Updates")
+        dlg.setMinimumWidth(520)
+        lay = QVBoxLayout(dlg)
+        lay.setSpacing(10)
+
+        ver_lbl = QLabel(f"Installed Version: v{APP_VERSION}")
+        ver_lbl.setStyleSheet("font-weight: 700; font-size: 13px;")
+        lay.addWidget(ver_lbl)
+
+        cfg = self.engine.store.load_settings()
+        url_row = QHBoxLayout()
+        url_row.addWidget(QLabel("Manifest URL:"))
+        url_edit = QLineEdit(str(cfg.get("update_manifest_url", DEFAULT_UPDATE_MANIFEST_URL)))
+        url_row.addWidget(url_edit, 1)
+        lay.addLayout(url_row)
+
+        status_lbl = QLabel("Click 'Check Now' to query release manifest (HTTPS + SHA-256 verified).")
+        status_lbl.setWordWrap(True)
+        lay.addWidget(status_lbl)
+
+        notes_lbl = QLabel("")
+        notes_lbl.setObjectName("MutedLabel")
+        notes_lbl.setWordWrap(True)
+        lay.addWidget(notes_lbl)
+
+        pbar = QProgressBar()
+        pbar.setRange(0, 100)
+        pbar.hide()
+        lay.addWidget(pbar)
+
+        update_info: dict[str, Any] = {}
+        active_thread: list[QThread] = []
+
+        b_row = QHBoxLayout()
+        b_check = QPushButton("Check Now")
+        b_check.setObjectName("PrimaryBtn")
+        b_dl = QPushButton("Download && Verify Update")
+        b_dl.setObjectName("SecondaryBtn")
+        b_dl.setEnabled(False)
+        b_cls = QPushButton("Close")
+        b_cls.setObjectName("SecondaryBtn")
+        b_cls.clicked.connect(dlg.reject)
+        b_row.addWidget(b_check)
+        b_row.addWidget(b_dl)
+        b_row.addStretch(1)
+        b_row.addWidget(b_cls)
+        lay.addLayout(b_row)
+
+        def _save_manifest_url() -> str:
+            u = url_edit.text().strip() or DEFAULT_UPDATE_MANIFEST_URL
+            s = self.engine.store.load_settings()
+            s["update_manifest_url"] = u
+            s["last_update_check_epoch"] = time.time()
+            self.engine.store.save_settings(s)
+            return u
+
+        def _on_check() -> None:
+            m_url = _save_manifest_url()
+            b_check.setEnabled(False)
+            b_dl.setEnabled(False)
+            status_lbl.setText("Checking update manifest...")
+
+            th = QThread(dlg)
+            wk = _Worker(lambda: check_for_updates(APP_VERSION, manifest_url=m_url))
+            wk.moveToThread(th)
+            th.started.connect(wk.run)
+
+            def _done(res: dict[str, Any]) -> None:
+                th.quit()
+                th.wait()
+                b_check.setEnabled(True)
+                update_info.clear()
+                update_info.update(res)
+                if res.get("update_available"):
+                    status_lbl.setText(
+                        f"Update available: v{res['latest_version']} "
+                        f"({_format_bytes(int(res.get('size_bytes', 0)))}) — SHA-256 present"
+                    )
+                    notes_lbl.setText(res.get("release_notes") or "No release notes provided.")
+                    b_dl.setEnabled(bool(res.get("download_url") and res.get("sha256")))
+                else:
+                    status_lbl.setText(f"You are up to date (v{APP_VERSION}).")
+                    notes_lbl.setText(f"Checked UTC: {res.get('checked_utc', '')}")
+
+            def _fail(msg: str) -> None:
+                th.quit()
+                th.wait()
+                b_check.setEnabled(True)
+                status_lbl.setText(f"Update check failed: {msg}")
+                notes_lbl.clear()
+
+            wk.finished.connect(_done)
+            wk.failed.connect(_fail)
+            active_thread.append(th)
+            th.start()
+
+        def _on_download() -> None:
+            dl_url = str(update_info.get("download_url", ""))
+            sha = str(update_info.get("sha256", ""))
+            if not dl_url or not sha:
+                return
+            b_check.setEnabled(False)
+            b_dl.setEnabled(False)
+            pbar.show()
+            pbar.setRange(0, 0)
+            status_lbl.setText("Downloading & verifying SHA-256 checksum...")
+            upd_dir = self.engine.store.root / "updates"
+
+            th = QThread(dlg)
+            wk = _Worker(lambda: download_and_verify_update(dl_url, sha, upd_dir))
+            wk.moveToThread(th)
+            th.started.connect(wk.run)
+
+            def _dl_done(pkg_path: Path) -> None:
+                th.quit()
+                th.wait()
+                pbar.setRange(0, 100)
+                pbar.setValue(100)
+                b_check.setEnabled(True)
+                status_lbl.setText(f"Verified SHA-256: {pkg_path.name}")
+                if pkg_path.suffix.lower() in (".exe", ".msi"):
+                    reply = QMessageBox.question(
+                        dlg,
+                        APP_NAME,
+                        f"Downloaded and verified {pkg_path.name}.\nLaunch installer and close SecureLocker now?",
+                    )
+                    if reply == QMessageBox.StandardButton.Yes:
+                        launch_verified_installer(pkg_path)
+                        dlg.accept()
+                        self._exit_application()
+                else:
+                    QMessageBox.information(
+                        dlg, APP_NAME, f"Verified update archive saved to:\n{pkg_path}"
+                    )
+
+            def _dl_fail(msg: str) -> None:
+                th.quit()
+                th.wait()
+                pbar.hide()
+                b_check.setEnabled(True)
+                status_lbl.setText(f"Download/verification failed: {msg}")
+
+            wk.finished.connect(_dl_done)
+            wk.failed.connect(_dl_fail)
+            active_thread.append(th)
+            th.start()
+
+        b_check.clicked.connect(_on_check)
+        b_dl.clicked.connect(_on_download)
+        dlg.exec()
+
+    def _open_shortcuts_dialog(self) -> None:
+        QMessageBox.information(
+            self,
+            f"{APP_NAME} — Keyboard Shortcuts",
+            "Ctrl+1  —  Vault Workspace\n"
+            "Ctrl+2  —  Pair 2FA Identity\n"
+            "Ctrl+D  —  Deleted Files & 15-Day Backups\n"
+            "Ctrl+O  —  Choose File to Lock\n"
+            "Ctrl+Shift+O  —  Choose Folder to Lock\n"
+            "Ctrl+U  —  Open .vlslock Container\n"
+            "Ctrl+Shift+D  —  Run Troubleshooter & Diagnostics\n"
+            "Ctrl+T  —  Toggle Light / Dark Theme\n"
+            "Ctrl+,  —  Settings\n"
+            "F1  —  Step-by-Step User Guide",
+        )
+
+    def _open_release_notes_dialog(self) -> None:
+        QMessageBox.information(
+            self,
+            f"{APP_NAME} v{APP_VERSION} — What's New",
+            f"SecureLocker v{APP_VERSION}\n\n"
+            "• Scrypt + HKDF-SHA256 + 4 MiB AES-256-GCM encryption\n"
+            "• RFC 6238 2FA Google Authenticator with strict anti-replay\n"
+            "• Windows NTFS Delete-Guard ACLs & 15-day shadow backup retention\n"
+            "• Deleted Files Viewer with per-file selective restore\n"
+            "• Desktop Menu Bar, System Tray, Troubleshooter & Verified Updater",
+        )
+
+    def _open_about_dialog(self) -> None:
+        QMessageBox.about(
+            self,
+            f"About {APP_NAME}",
+            f"<h3>{APP_NAME} v{APP_VERSION}</h3>"
+            "<p>Zero-plaintext File &amp; Folder Vault protected with Passphrase, Windows DPAPI, "
+            "Google Authenticator 2FA, NTFS Delete-Guard, and 15-day verified backups.</p>"
+            f"<p><b>Runtime:</b> Python {platform.python_version()} • PySide6 {PYSIDE_VERSION} • "
+            f"cryptography {cryptography.__version__}</p>"
+            f"<p><b>Repository:</b> https://github.com/{GITHUB_REPO}<br>"
+            "<b>License:</b> MIT License</p>",
+        )
+
+    def _maybe_auto_check_updates(self) -> None:
+        cfg = self.engine.store.load_settings()
+        if not cfg.get("auto_check_updates", False):
+            return
+        last_chk = float(cfg.get("last_update_check_epoch", 0.0) or 0.0)
+        if time.time() - last_chk < 86400.0:
+            return
+        m_url = str(cfg.get("update_manifest_url", DEFAULT_UPDATE_MANIFEST_URL))
+        th = QThread(self)
+        wk = _Worker(lambda: check_for_updates(APP_VERSION, manifest_url=m_url))
+        wk.moveToThread(th)
+        th.started.connect(wk.run)
+
+        def _done(res: dict[str, Any]) -> None:
+            th.quit()
+            th.wait()
+            s = self.engine.store.load_settings()
+            s["last_update_check_epoch"] = time.time()
+            self.engine.store.save_settings(s)
+            if res.get("update_available"):
+                self._set_footer(
+                    f"Update v{res['latest_version']} available — open Help -> Check for Updates.",
+                    tone="busy",
+                )
+
+        def _err(_msg: str) -> None:
+            th.quit()
+            th.wait()
+
+        wk.finished.connect(_done)
+        wk.failed.connect(_err)
+        self._startup_upd_thread = th
+        th.start()
+
 
 # Alias for backward compatibility in imports
 SecureLockerApp = SecureLockerWindow
@@ -2837,15 +3577,44 @@ def main(argv: list[str] | None = None) -> int:
         "--state-dir", default=None, help="Override SecureLocker state directory."
     )
     parser.add_argument(
-        "--theme", choices=("light", "dark"), default="light", help="Initial UI color theme."
+        "--theme", choices=("light", "dark"), default=None, help="Initial UI color theme."
+    )
+    parser.add_argument(
+        "--no-single-instance",
+        action="store_true",
+        help="Allow launching a separate window instance (for tests).",
     )
     args = parser.parse_args(argv)
 
     app = QApplication.instance() or QApplication(sys.argv)
+    app.setApplicationName(APP_NAME)
+    app.setApplicationVersion(APP_VERSION)
+
+    if not args.no_single_instance and SingleInstanceBridge.send_activation(args.target or ""):
+        return 0
+
+    store = VaultStateStore(args.state_dir)
+    saved_theme = str(store.load_settings().get("theme", "light"))
+    chosen_theme = args.theme or (saved_theme if saved_theme in PALETTES else "light")
+
     win = SecureLockerWindow(
-        state_root=args.state_dir, initial_target=args.target, theme_name=args.theme
+        state_root=args.state_dir, initial_target=args.target, theme_name=chosen_theme
     )
+
+    bridge: SingleInstanceBridge | None = None
+    if not args.no_single_instance:
+        bridge = SingleInstanceBridge()
+
+        def _on_activate(remote_target: str) -> None:
+            win._restore_from_tray()
+            if remote_target:
+                win.set_target_path(remote_target)
+
+        bridge.start(_on_activate)
+        app.aboutToQuit.connect(bridge.stop)
+
     win.show()
+    QTimer.singleShot(2500, win._maybe_auto_check_updates)
     return app.exec()
 
 

@@ -6,7 +6,14 @@ import os
 from pathlib import Path
 
 APP_NAME = "SecureLocker"
+APP_VERSION = "1.0.0"
 TOTP_ISSUER = "SecureLocker"
+GITHUB_REPO = "sumit01-coder/FIle-folder-secure"
+DEFAULT_UPDATE_MANIFEST_URL = (
+    f"https://github.com/{GITHUB_REPO}/releases/latest/download/update-manifest.json"
+)
+UPDATE_CHECK_TIMEOUT_SEC = 10
+DESKTOP_ICON_REL_PATH = "assets/securelocker.ico"
 
 CONTAINER_MAGIC = b"VLSVLT01"
 FORMAT_ID = "VLSVLT01"

@@ -75,19 +75,38 @@ def create_windows_shortcut(
     if os.name != "nt":
         raise RuntimeError("Windows .lnk shortcuts are only supported on Windows.")
 
-    app_dir = sync_runtime_to_appdata(state_root)
-    gui_script = app_dir / "locker_gui.pyw"
-    pythonw = find_pythonw_executable()
-    full_args = f'"{gui_script}"' + (f" {arguments}" if arguments else "")
-    work = working_dir or app_dir
+    if getattr(sys, "frozen", False):
+        exe_path = Path(sys.executable).resolve()
+        app_dir = exe_path.parent
+        target_exe = str(exe_path)
+        full_args = arguments
+        work = working_dir or app_dir
+        ico_candidate = app_dir / "secure_locker" / "assets" / "securelocker.ico"
+        if not ico_candidate.is_file():
+            ico_candidate = app_dir / "assets" / "securelocker.ico"
+        icon_loc = f"{ico_candidate},0" if ico_candidate.is_file() else f"{exe_path},0"
+    else:
+        app_dir = sync_runtime_to_appdata(state_root)
+        gui_script = app_dir / "locker_gui.pyw"
+        pythonw = find_pythonw_executable()
+        target_exe = str(pythonw)
+        full_args = f'"{gui_script}"' + (f" {arguments}" if arguments else "")
+        work = working_dir or app_dir
+        ico_candidate = app_dir / "secure_locker" / "assets" / "securelocker.ico"
+        icon_loc = (
+            f"{ico_candidate},0"
+            if ico_candidate.is_file()
+            else os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "shell32.dll") + ",47"
+        )
     shortcut_path.parent.mkdir(parents=True, exist_ok=True)
 
     env = os.environ.copy()
     env["SLK_LNK_PATH"] = str(shortcut_path)
-    env["SLK_TARGET_EXE"] = str(pythonw)
+    env["SLK_TARGET_EXE"] = target_exe
     env["SLK_ARGS"] = full_args
     env["SLK_WORKDIR"] = str(work)
     env["SLK_DESC"] = description
+    env["SLK_ICON"] = icon_loc
 
     ps_script = (
         "$ws = New-Object -ComObject WScript.Shell; "
@@ -96,15 +115,17 @@ def create_windows_shortcut(
         "$sc.Arguments = $env:SLK_ARGS; "
         "$sc.WorkingDirectory = $env:SLK_WORKDIR; "
         "$sc.Description = $env:SLK_DESC; "
-        "$sc.IconLocation = \"$env:SystemRoot\\System32\\shell32.dll,47\"; "
+        "$sc.IconLocation = $env:SLK_ICON; "
         "$sc.Save()"
     )
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     res = subprocess.run(
         ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
         env=env,
         capture_output=True,
         text=True,
         check=False,
+        creationflags=flags,
     )
     if res.returncode != 0:
         raise RuntimeError(f"Failed to create shortcut {shortcut_path}: {res.stderr.strip()}")

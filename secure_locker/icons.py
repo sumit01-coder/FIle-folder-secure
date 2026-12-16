@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QByteArray, QRectF, Qt
+from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QRectF, Qt
 from PySide6.QtGui import QIcon, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
+import struct
+from pathlib import Path
 
 # Open-source Lucide-compatible 24x24 SVG paths (stroke-based & multi-color brand glyphs)
 _SVG_TEMPLATES: dict[str, str] = {
@@ -207,3 +209,37 @@ def render_svg_icon(name: str, size: int = 18, color: str = "#334155") -> QIcon:
     icon = QIcon()
     icon.addPixmap(render_svg_pixmap(name, size=size, color=color, dpr=2.0))
     return icon
+
+
+def generate_multi_res_ico(
+    out_path: Path,
+    icon_name: str = "brand_shield",
+    sizes: tuple[int, ...] = (16, 24, 32, 48, 64, 128, 256),
+) -> Path:
+    """Render SVG brand glyph into a standard Windows PNG-encoded multi-size .ico file."""
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    png_blobs: list[tuple[int, bytes]] = []
+    for sz in sizes:
+        pix = render_svg_pixmap(icon_name, size=sz, dpr=1.0)
+        qbuf = QBuffer()
+        qbuf.open(QIODevice.OpenModeFlag.WriteOnly)
+        pix.save(qbuf, "PNG")
+        data = bytes(qbuf.data())
+        qbuf.close()
+        png_blobs.append((sz, data))
+
+    header = struct.pack("<HHH", 0, 1, len(png_blobs))
+    offset = 6 + 16 * len(png_blobs)
+    entries = bytearray()
+    payload = bytearray()
+    for sz, blob in png_blobs:
+        dim = 0 if sz >= 256 else sz
+        entries += struct.pack("<BBBBHHII", dim, dim, 0, 0, 1, 32, len(blob), offset)
+        payload += blob
+        offset += len(blob)
+
+    tmp = out_path.with_name(f".{out_path.name}.tmp")
+    tmp.write_bytes(bytes(header) + bytes(entries) + bytes(payload))
+    tmp.replace(out_path)
+    return out_path

@@ -1,4 +1,4 @@
-name: Vault Safety & Security Tests
+name: Vault Safety, Desktop Build & Security Tests
 
 on:
   push:
@@ -13,12 +13,12 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Guard against committed vault artifacts
+      - name: Guard against committed vault or build artifacts
         shell: pwsh
         run: |
-          $forbidden = git ls-files '*.vlslock' 'LOCKED_README.txt' '*.lnk' '*.dpapi'
+          $forbidden = git ls-files '*.vlslock' 'LOCKED_README.txt' '*.lnk' '*.dpapi' 'dist/**' 'build/**'
           if ($forbidden) {
-            Write-Error "Forbidden vault/shortcut artifacts tracked in Git:`n$forbidden"
+            Write-Error "Forbidden vault or build artifacts tracked in Git:`n$forbidden"
             exit 1
           }
 
@@ -27,8 +27,46 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Install dependencies
+      - name: Install runtime & test dependencies
         run: python -m pip install --upgrade pip -r requirements.txt
 
-      - name: Run adversarial security & vault tests
+      - name: Run full security, retention, diagnostics & GUI tests
         run: python -B -m unittest discover -s tests -p "test_*.py" -v
+
+  desktop-build-smoke:
+    needs: guardrails-and-tests
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install app + PyInstaller build tools
+        run: python -m pip install --upgrade pip -r requirements.txt "pyinstaller>=6.0"
+
+      - name: Build standalone Windows desktop binary
+        run: python -B scripts/build_desktop.py --no-installer
+
+      - name: Smoke-test bundled SecureLocker.exe CLI help
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "dist/SecureLocker/SecureLocker.exe")) {
+            Write-Error "Missing SecureLocker.exe"
+            exit 1
+          }
+          $proc = Start-Process -FilePath ".\dist\SecureLocker\SecureLocker.exe" -ArgumentList "--help" -Wait -PassThru -NoNewWindow
+          if ($proc.ExitCode -ne 0) { exit $proc.ExitCode }
+
+      - name: Upload portable Windows desktop build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SecureLocker-Portable-win64
+          path: |
+            dist/SecureLocker-Portable-*-win64.zip
+            dist/SHA256SUMS.txt
+            dist/update-manifest.json
+          retention-days: 7

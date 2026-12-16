@@ -423,6 +423,23 @@ QMessageBox QPushButton {{
 QMessageBox QPushButton:hover {{
     background-color: {p.accent_primary_hover};
 }}
+QMenuBar {{
+    background-color: {p.bg_card};
+    color: {p.text_primary};
+    border-bottom: 1px solid {p.border_subtle};
+    padding: 3px 10px;
+    font-size: 12px;
+    font-weight: 500;
+}}
+QMenuBar::item {{
+    background: transparent;
+    padding: 4px 10px;
+    border-radius: 6px;
+}}
+QMenuBar::item:selected {{
+    background-color: {p.accent_soft_bg};
+    color: {p.accent_soft_fg};
+}}
 QMenu {{
     background-color: {p.bg_card};
     color: {p.text_primary};
@@ -431,11 +448,16 @@ QMenu {{
     padding: 5px;
 }}
 QMenu::item {{
-    padding: 6px 14px;
+    padding: 6px 16px;
     border-radius: 6px;
 }}
 QMenu::item:selected {{
     background-color: {p.accent_soft_bg};
     color: {p.accent_soft_fg};
+}}
+QMenu::separator {{
+    height: 1px;
+    background-color: {p.border_subtle};
+    margin: 4px 8px;
 }}
 """
