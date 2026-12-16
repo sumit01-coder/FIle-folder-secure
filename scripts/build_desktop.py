@@ -21,7 +21,6 @@ sys.path.insert(0, str(ROOT_DIR))
 
 from secure_locker.constants import APP_NAME, APP_VERSION, GITHUB_REPO
 from secure_locker.dpapi import utc_now_iso
-from secure_locker.icons import generate_multi_res_ico
 from secure_locker.updater import extract_changelog_for_version, verify_windows_authenticode
 
 
@@ -39,6 +38,7 @@ def _sha256_file(path: Path) -> str:
 def ensure_app_icon(ico_path: Path) -> Path:
     """Generate securelocker.ico from the brand_shield SVG using QtGui."""
     from PySide6.QtWidgets import QApplication
+    from secure_locker.icons import generate_multi_res_ico
 
     app = QApplication.instance() or QApplication([])
     _ = app

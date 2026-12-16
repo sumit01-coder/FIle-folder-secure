@@ -19,12 +19,20 @@ jobs:
     runs-on: windows-latest
     outputs:
       version: ${{ steps.ver.outputs.version }}
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
 
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
       - name: Resolve and validate release version
         id: ver
+        env:
+          SIGNING_PFX_BASE64: ${{ secrets.SIGNING_PFX_BASE64 }}
         shell: pwsh
         run: |
           if ("${{ github.ref_type }}" -eq "tag") {
@@ -38,11 +46,8 @@ jobs:
             exit 1
           }
           "version=$tagVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-
-      - name: Set up Python 3.13
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
+          $hasPfx = if ([string]::IsNullOrWhiteSpace($env:SIGNING_PFX_BASE64)) { "0" } else { "1" }
+          "has_pfx=$hasPfx" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
       - name: Install runtime and PyInstaller
         run: python -m pip install --upgrade pip -r requirements.txt "pyinstaller>=6.0"
@@ -57,9 +62,7 @@ jobs:
         run: python -B scripts/build_desktop.py --version "${{ steps.ver.outputs.version }}"
 
       - name: Verify Authenticode signature if PFX signing was used
-        if: ${{ env.HAS_PFX == '1' }}
-        env:
-          HAS_PFX: ${{ secrets.SIGNING_PFX_BASE64 != '' && '1' || '0' }}
+        if: ${{ steps.ver.outputs.has_pfx == '1' }}
         shell: pwsh
         run: |
           $exe = "dist/SecureLockerSetup-v${{ steps.ver.outputs.version }}.exe"
@@ -70,6 +73,7 @@ jobs:
           }
 
       - name: Upload release bundle artifact
+        id: upload
         uses: actions/upload-artifact@v4
         with:
           name: release-bundle
@@ -82,21 +86,32 @@ jobs:
 
   signpath-sign-and-release:
     needs: build-windows
-    if: ${{ vars.SIGNPATH_PROJECT_SLUG != '' && vars.SIGNPATH_SIGNING_POLICY_SLUG != '' }}
+    if: ${{ vars.SIGNPATH_PROJECT_SLUG && vars.SIGNPATH_SIGNING_POLICY_SLUG }}
     runs-on: windows-latest
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
 
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Download unsigned release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: release-bundle
+          path: dist
+
       - name: Submit artifacts to SignPath Foundation OSS signing
-        uses: signpath/github-action-submit-signing-request@v2
+        uses: signpath/github-action-submit-signing-request@v3
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
           organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
           project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
           signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
           artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG || 'default' }}
-          github-artifact-name: release-bundle
+          github-artifact-id: ${{ needs.build-windows.outputs.artifact_id }}
           wait-for-completion: true
           output-artifact-directory: dist
 
@@ -124,7 +139,7 @@ jobs:
 
   publish-release:
     needs: build-windows
-    if: ${{ vars.SIGNPATH_PROJECT_SLUG == '' || vars.SIGNPATH_SIGNING_POLICY_SLUG == '' }}
+    if: ${{ !vars.SIGNPATH_PROJECT_SLUG || !vars.SIGNPATH_SIGNING_POLICY_SLUG }}
     runs-on: windows-latest
     steps:
       - name: Download release bundle
