@@ -89,7 +89,11 @@ from .shortcuts import (
     sync_runtime_to_appdata,
 )
 from .theme import FONT_MONO, PALETTES, ThemePalette, build_qss
-from .updater import check_for_updates, download_and_verify_update, launch_verified_installer
+from .updater import (
+    apply_verified_update,
+    check_for_updates,
+    download_and_verify_update,
+)
 from .vault import PendingPairing, PendingRecovery, VaultEngine
 
 
@@ -328,6 +332,119 @@ class _PasswordBox(QFrame):
         )
 
 
+class _ProgressBridge(QObject):
+    """Marshals background download progress safely onto the Qt UI thread."""
+
+    changed = Signal(int, int)
+
+
+class _ToastBanner(QFrame):
+    """Non-blocking frosted toast banner with severity icon, action button, and dismiss."""
+
+    actionClicked = Signal(str)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("ToastBanner")
+        self.setProperty("level", "info")
+        self.setFixedWidth(365)
+        self._action_key = ""
+
+        eff = QGraphicsDropShadowEffect(self)
+        eff.setBlurRadius(22)
+        eff.setOffset(0, 6)
+        eff.setColor(QColor(15, 35, 80, 38))
+        self.setGraphicsEffect(eff)
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(12, 10, 10, 10)
+        lay.setSpacing(10)
+
+        self.icon_lbl = QLabel()
+        self.icon_lbl.setFixedSize(20, 20)
+        lay.addWidget(self.icon_lbl, 0, Qt.AlignmentFlag.AlignTop)
+
+        txt_col = QVBoxLayout()
+        txt_col.setSpacing(2)
+        self.title_lbl = QLabel("")
+        self.title_lbl.setStyleSheet("font-size: 12px; font-weight: 700;")
+        self.msg_lbl = QLabel("")
+        self.msg_lbl.setWordWrap(True)
+        self.msg_lbl.setStyleSheet("font-size: 11px;")
+        txt_col.addWidget(self.title_lbl)
+        txt_col.addWidget(self.msg_lbl)
+        lay.addLayout(txt_col, 1)
+
+        self.act_btn = QPushButton("View")
+        self.act_btn.setObjectName("SmallPillBtn")
+        self.act_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.act_btn.clicked.connect(self._on_action)
+        self.act_btn.hide()
+        lay.addWidget(self.act_btn)
+
+        self.close_btn = QPushButton("×")
+        self.close_btn.setObjectName("IconBtn")
+        self.close_btn.setFixedSize(22, 22)
+        self.close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.close_btn.clicked.connect(self.hide)
+        lay.addWidget(self.close_btn, 0, Qt.AlignmentFlag.AlignTop)
+
+        self._hide_timer = QTimer(self)
+        self._hide_timer.setSingleShot(True)
+        self._hide_timer.timeout.connect(self.hide)
+        self.hide()
+
+    def _on_action(self) -> None:
+        key = self._action_key
+        self.hide()
+        if key:
+            self.actionClicked.emit(key)
+
+    def show_toast(
+        self,
+        title: str,
+        message: str,
+        *,
+        level: str = "info",
+        action_key: str = "",
+        action_label: str = "",
+        palette: ThemePalette | None = None,
+        duration_ms: int = 4800,
+    ) -> None:
+        self.setProperty("level", level)
+        self.style().unpolish(self)
+        self.style().polish(self)
+        self.title_lbl.setText(title)
+        self.msg_lbl.setText(message)
+        self._action_key = action_key
+        if action_key and action_label:
+            self.act_btn.setText(action_label)
+            self.act_btn.show()
+        else:
+            self.act_btn.hide()
+
+        icon_color = "#1668E3"
+        icon_name = "info"
+        if level == "success":
+            icon_name = "shield_check_green"
+            icon_color = "#16A34A"
+        elif level == "warn":
+            icon_name = "alert_triangle"
+            icon_color = palette.amber_pill_fg if palette else "#B45309"
+        elif level == "error":
+            icon_name = "alert_triangle"
+            icon_color = palette.red_pill_fg if palette else "#B91C1C"
+        elif level == "update":
+            icon_name = "download"
+            icon_color = palette.accent_primary if palette else "#1668E3"
+        self.icon_lbl.setPixmap(render_svg_pixmap(icon_name, 18, icon_color))
+
+        self.adjustSize()
+        self.raise_()
+        self.show()
+        self._hide_timer.start(duration_ms)
+
+
 class SecureLockerWindow(QMainWindow):
     """Main PySide6 window matching the airy cloud-vault UI with SVG icons and soft shadows."""
 
@@ -350,6 +467,9 @@ class SecureLockerWindow(QMainWindow):
         self._vault_entries: list[dict[str, Any]] = []
         self._deleted_entries: list[dict[str, Any]] = []
         self._snapshot_entries: list[dict[str, Any]] = []
+        self._notifications: list[dict[str, Any]] = []
+        self._last_deleted_alert_count = 0
+        self._latest_update_info: dict[str, Any] = {}
         self._vault_map: dict[str, str] = {}
         self._thread: QThread | None = None
         self._worker: _Worker | None = None
@@ -359,8 +479,8 @@ class SecureLockerWindow(QMainWindow):
 
         self.setWindowTitle(f"{APP_NAME} v{APP_VERSION} — Quick File & Folder Vault")
         self.setWindowIcon(render_svg_icon("brand_shield", 32))
-        self.resize(1160, 720)
-        self.setMinimumSize(1020, 650)
+        self.resize(1180, 760)
+        self.setMinimumSize(1040, 680)
         self.setAcceptDrops(True)
 
         self._build_ui()
@@ -408,6 +528,21 @@ class SecureLockerWindow(QMainWindow):
 
         outer.addWidget(self._build_footer())
 
+        self.toast_banner = _ToastBanner(self)
+        self.toast_banner.actionClicked.connect(self._dispatch_notification_action)
+        self._position_toast()
+
+    def _position_toast(self) -> None:
+        if hasattr(self, "toast_banner"):
+            self.toast_banner.adjustSize()
+            x = max(16, self.width() - self.toast_banner.width() - 22)
+            y = max(54, self.height() - self.toast_banner.height() - 56)
+            self.toast_banner.move(x, y)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._position_toast()
+
     def _build_header(self) -> QHBoxLayout:
         row = QHBoxLayout()
         row.setSpacing(10)
@@ -444,6 +579,13 @@ class SecureLockerWindow(QMainWindow):
 
         row.addStretch(1)
 
+        self.btn_update_pill = QPushButton(" Update Ready")
+        self.btn_update_pill.setObjectName("UpdatePillBtn")
+        self.btn_update_pill.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_update_pill.clicked.connect(self._open_updates_dialog)
+        self.btn_update_pill.hide()
+        row.addWidget(self.btn_update_pill)
+
         self.btn_pin_desktop = QPushButton("Pin Desktop")
         self.btn_pin_desktop.setObjectName("HeaderPillBtn")
         self.btn_pin_desktop.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -459,9 +601,16 @@ class SecureLockerWindow(QMainWindow):
         self.btn_sync.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_sync.clicked.connect(self._on_sync_app)
 
+        self.btn_notifications = QPushButton(" 0")
+        self.btn_notifications.setObjectName("HeaderPillBtn")
+        self.btn_notifications.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_notifications.setToolTip("Open Notification Center (Ctrl+N)")
+        self.btn_notifications.clicked.connect(self._open_notifications_dialog)
+
         row.addWidget(self.btn_pin_desktop)
         row.addWidget(self.btn_start_menu)
         row.addWidget(self.btn_sync)
+        row.addWidget(self.btn_notifications)
 
         # Sun / Moon segmented theme toggle
         theme_track = QFrame()
@@ -731,8 +880,8 @@ class SecureLockerWindow(QMainWindow):
         self.empty_frame = QFrame()
         self.empty_frame.setObjectName("DropZone")
         ef_lay = QVBoxLayout(self.empty_frame)
-        ef_lay.setContentsMargins(24, 20, 24, 20)
-        ef_lay.setSpacing(10)
+        ef_lay.setContentsMargins(18, 14, 18, 14)
+        ef_lay.setSpacing(7)
 
         ef_hdr = QHBoxLayout()
         ef_hdr.setSpacing(10)
@@ -777,7 +926,7 @@ class SecureLockerWindow(QMainWindow):
             step_card = QFrame()
             step_card.setObjectName("SurfaceCard")
             sc_l = QHBoxLayout(step_card)
-            sc_l.setContentsMargins(12, 8, 12, 8)
+            sc_l.setContentsMargins(12, 6, 12, 6)
             sc_l.setSpacing(10)
             num_pill = QLabel(num)
             num_pill.setFixedSize(22, 22)
@@ -1631,6 +1780,8 @@ class SecureLockerWindow(QMainWindow):
 
     def _build_menubar(self) -> None:
         mb = self.menuBar()
+        mb.setNativeMenuBar(False)
+        mb.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         mb.clear()
 
         # File Menu
@@ -1715,6 +1866,11 @@ class SecureLockerWindow(QMainWindow):
         act_act = QAction("Activity Log", self)
         act_act.triggered.connect(lambda: self._navigate("activity"))
         m_view.addAction(act_act)
+
+        act_notif = QAction("Notification Center...", self)
+        act_notif.setShortcut(QKeySequence("Ctrl+N"))
+        act_notif.triggered.connect(self._open_notifications_dialog)
+        m_view.addAction(act_notif)
 
         act_set = QAction("Settings", self)
         act_set.setShortcut(QKeySequence("Ctrl+,"))
@@ -1811,6 +1967,10 @@ class SecureLockerWindow(QMainWindow):
         a_open.triggered.connect(self._restore_from_tray)
         a_del = t_menu.addAction("Deleted Files & Backups (15d)")
         a_del.triggered.connect(lambda: (self._restore_from_tray(), self._navigate("backups")))
+        self.tray_act_notif = t_menu.addAction("Notifications (0)")
+        self.tray_act_notif.triggered.connect(
+            lambda: (self._restore_from_tray(), self._open_notifications_dialog())
+        )
         t_menu.addSeparator()
         a_upd = t_menu.addAction("Check for Updates...")
         a_upd.triggered.connect(lambda: (self._restore_from_tray(), self._open_updates_dialog()))
@@ -1908,6 +2068,8 @@ class SecureLockerWindow(QMainWindow):
         self.btn_pin_desktop.setIcon(render_svg_icon("pin", 14, p.accent_primary))
         self.btn_start_menu.setIcon(render_svg_icon("workspace", 14, p.text_primary))
         self.btn_sync.setIcon(render_svg_icon("refresh", 14, p.text_primary))
+        self.btn_update_pill.setIcon(render_svg_icon("download", 14, p.green_pill_fg))
+        self._update_notification_ui()
 
         self.btn_light_theme.setProperty("active", p.name == "light")
         self.btn_dark_theme.setProperty("active", p.name == "dark")
@@ -2102,6 +2264,35 @@ class SecureLockerWindow(QMainWindow):
                 else f"{APP_NAME} v{APP_VERSION} — Ready ({total} vault(s))"
             )
             self.tray_icon.setToolTip(tip)
+
+        if del_count > 0 and del_count != self._last_deleted_alert_count:
+            self._last_deleted_alert_count = del_count
+            self._push_notification(
+                "Deleted Files Recoverable",
+                f"{del_count} deleted file(s) detected and protected inside 15-day encrypted backups.",
+                level="warn",
+                action_key="backups",
+                action_label="View Deleted",
+                dedupe_key="deleted_files_alert",
+                show_toast=not self.isHidden(),
+                tray_popup=self.isHidden(),
+            )
+        elif del_count == 0:
+            self._last_deleted_alert_count = 0
+
+        expiring = [s for s in self._snapshot_entries if int(s.get("days_remaining", 99)) <= 3]
+        if expiring:
+            min_d = min(int(s.get("days_remaining", 0)) for s in expiring)
+            self._push_notification(
+                "15-Day Backup Expiring Soon",
+                f"{len(expiring)} backup snapshot(s) will auto-prune in {min_d} day(s).",
+                level="warn",
+                action_key="backups",
+                action_label="Open Backups",
+                dedupe_key="backup_expiring_soon",
+                show_toast=False,
+            )
+
         self._populate_table()
         self._populate_backups_views()
 
@@ -2744,10 +2935,10 @@ class SecureLockerWindow(QMainWindow):
             self._refresh_vaults(select_vault_id=vid)
             self._refresh_activity()
             self._set_footer(f"Restored '{entry['rel_path']}' to {res['restored_path']}.")
-            QMessageBox.information(
-                self,
-                APP_NAME,
-                f"Restored '{entry['rel_path']}' (100% verified)!\n\nDestination: {res['restored_path']}",
+            self._push_notification(
+                "Deleted File Restored",
+                f"Restored '{entry['rel_path']}' (100% SHA-256 & AES-GCM verified) to {res['restored_path']}.",
+                level="success",
             )
 
         self._run_bg(_do, _done, f"Verifying 2FA & restoring {entry['rel_path']}...")
@@ -2790,10 +2981,10 @@ class SecureLockerWindow(QMainWindow):
             self._refresh_vaults(select_vault_id=vid)
             self._refresh_activity()
             self._set_footer(f"Restored {len(paths)} deleted file(s) to {res['restored_path']}.")
-            QMessageBox.information(
-                self,
-                APP_NAME,
-                f"Restored {len(paths)} deleted file(s)!\n\nDestination: {res['restored_path']}",
+            self._push_notification(
+                "Deleted Files Restored",
+                f"Restored {len(paths)} deleted file(s) cleanly to {res['restored_path']}.",
+                level="success",
             )
 
         self._run_bg(_do, _done, f"Restoring {len(paths)} deleted files...")
@@ -2819,8 +3010,10 @@ class SecureLockerWindow(QMainWindow):
             self._refresh_vaults(select_vault_id=vid)
             self._refresh_activity()
             self._set_footer(f"100% restored to {res['restored_path']}.")
-            QMessageBox.information(
-                self, APP_NAME, f"Full vault restored (100% verified)!\n\nDestination: {res['restored_path']}"
+            self._push_notification(
+                "15-Day Snapshot Restored",
+                f"Restored 100% of vault to {res['restored_path']}.",
+                level="success",
             )
 
         self._run_bg(_do, _done, "Verifying 2FA, AES-256-GCM tags, and restoring snapshot...")
@@ -2925,12 +3118,12 @@ class SecureLockerWindow(QMainWindow):
             self._set_footer(
                 f"Locked {res['entry_count']} entries • {guard_note} • {backup_note}."
             )
-            QMessageBox.information(
-                self,
-                APP_NAME,
-                f"Sealed and verified!\n\nContainer: {res['container_path']}\n"
-                f"Entries: {res['entry_count']}\nSHA-256: {res['manifest_sha256'][:16]}...\n"
-                f"Protection: {guard_note} | {backup_note}",
+            self._push_notification(
+                "Vault Sealed & Verified",
+                f"Sealed {res['entry_count']} entry(s) • {guard_note} • {backup_note}.",
+                level="success",
+                action_key="backups",
+                action_label="Backups",
             )
 
         self._run_bg(_do, _done, "Deriving keys, compressing, encrypting, and self-verifying...")
@@ -2971,10 +3164,10 @@ class SecureLockerWindow(QMainWindow):
             self._refresh_vaults(select_vault_id=res["vault_id"])
             self._refresh_activity()
             self._set_footer(f"Unlocked to {res['restored_path']}.")
-            QMessageBox.information(
-                self,
-                APP_NAME,
-                f"Unlocked successfully!\n\nRestored: {res['restored_path']}\nEntries: {res['entry_count']}",
+            self._push_notification(
+                "Vault Unlocked",
+                f"Restored {res['entry_count']} item(s) cleanly to {res['restored_path']}.",
+                level="success",
             )
 
         self._run_bg(_do, _done, "Verifying 2FA + passphrase and restoring files...")
@@ -2994,11 +3187,10 @@ class SecureLockerWindow(QMainWindow):
             self._set_footer(
                 f"Verified {res['chunk_count']} chunks • SHA-256 {res['manifest_sha256'][:12]}..."
             )
-            QMessageBox.information(
-                self,
-                APP_NAME,
-                f"Container integrity 100% verified!\n\nEntries: {res['entry_count']}\n"
-                f"Chunks: {res['chunk_count']}\nSHA-256: {res['manifest_sha256']}",
+            self._push_notification(
+                "Integrity 100% Verified",
+                f"{res['entry_count']} entries & {res['chunk_count']} chunks verified (SHA-256 {res['manifest_sha256'][:12]}...).",
+                level="success",
             )
 
         self._run_bg(_do, _done, "Verifying 2FA, AES-256-GCM tags, EOF, and SHA-256...")
@@ -3101,7 +3293,7 @@ class SecureLockerWindow(QMainWindow):
         try:
             lnk = pin_to_desktop(self.engine.store.root)
             self._set_footer(f"Pinned shortcut to Desktop: {lnk}")
-            QMessageBox.information(self, APP_NAME, f"Desktop shortcut created:\n{lnk}")
+            self._push_notification("Desktop Shortcut Created", str(lnk), level="success")
         except Exception as exc:
             QMessageBox.critical(self, APP_NAME, str(exc))
 
@@ -3109,7 +3301,7 @@ class SecureLockerWindow(QMainWindow):
         try:
             lnk = install_start_menu_shortcut(self.engine.store.root)
             self._set_footer(f"Created Start Menu shortcut: {lnk}")
-            QMessageBox.information(self, APP_NAME, f"Start Menu shortcut created:\n{lnk}")
+            self._push_notification("Start Menu Shortcut Created", str(lnk), level="success")
         except Exception as exc:
             QMessageBox.critical(self, APP_NAME, str(exc))
 
@@ -3117,9 +3309,206 @@ class SecureLockerWindow(QMainWindow):
         try:
             app_dir = sync_runtime_to_appdata(self.engine.store.root)
             self._set_footer(f"Synced app runtime to {app_dir}")
-            QMessageBox.information(self, APP_NAME, f"Runtime synced to:\n{app_dir}")
+            self._push_notification("AppData Runtime Synced", str(app_dir), level="success")
         except Exception as exc:
             QMessageBox.critical(self, APP_NAME, str(exc))
+
+    # ---- Notifications Center ----
+
+    def _push_notification(
+        self,
+        title: str,
+        message: str,
+        *,
+        level: str = "info",
+        action_key: str = "",
+        action_label: str = "",
+        dedupe_key: str = "",
+        show_toast: bool = True,
+        tray_popup: bool = False,
+    ) -> None:
+        ts_str = datetime.now().strftime("%H:%M:%S")
+        if dedupe_key:
+            for existing in self._notifications:
+                if existing.get("dedupe_key") == dedupe_key:
+                    existing.update(
+                        {
+                            "timestamp": ts_str,
+                            "title": title,
+                            "message": message,
+                            "level": level,
+                            "read": False,
+                            "action_key": action_key,
+                            "action_label": action_label,
+                        }
+                    )
+                    break
+            else:
+                self._notifications.insert(
+                    0,
+                    {
+                        "timestamp": ts_str,
+                        "title": title,
+                        "message": message,
+                        "level": level,
+                        "read": False,
+                        "action_key": action_key,
+                        "action_label": action_label,
+                        "dedupe_key": dedupe_key,
+                    },
+                )
+        else:
+            self._notifications.insert(
+                0,
+                {
+                    "timestamp": ts_str,
+                    "title": title,
+                    "message": message,
+                    "level": level,
+                    "read": False,
+                    "action_key": action_key,
+                    "action_label": action_label,
+                    "dedupe_key": "",
+                },
+            )
+        self._notifications = self._notifications[:50]
+        self._update_notification_ui()
+
+        if show_toast and hasattr(self, "toast_banner"):
+            self.toast_banner.show_toast(
+                title,
+                message,
+                level=level,
+                action_key=action_key,
+                action_label=action_label,
+                palette=self.palette,
+            )
+            self._position_toast()
+
+        if tray_popup and self.tray_icon is not None and QSystemTrayIcon.supportsMessages():
+            ico = (
+                QSystemTrayIcon.MessageIcon.Warning
+                if level == "warn"
+                else (
+                    QSystemTrayIcon.MessageIcon.Critical
+                    if level == "error"
+                    else QSystemTrayIcon.MessageIcon.Information
+                )
+            )
+            self.tray_icon.showMessage(f"{APP_NAME} — {title}", message, ico, 4000)
+
+    def _update_notification_ui(self) -> None:
+        unread = sum(1 for n in self._notifications if not n.get("read"))
+        if hasattr(self, "btn_notifications"):
+            p = self.palette
+            icon_clr = p.amber_pill_fg if unread > 0 else p.icon_muted
+            self.btn_notifications.setIcon(render_svg_icon("bell", 14, icon_clr))
+            self.btn_notifications.setText(f" {unread}")
+        if hasattr(self, "tray_act_notif") and self.tray_act_notif is not None:
+            self.tray_act_notif.setText(f"Notifications ({unread} unread)")
+
+    def _dispatch_notification_action(self, action_key: str) -> None:
+        if action_key in ("workspace", "vaults", "backups", "recovery", "pair", "activity", "guide", "settings"):
+            self._navigate(action_key)
+        elif action_key == "updates":
+            self._open_updates_dialog()
+        elif action_key == "troubleshooter":
+            self._open_troubleshooter_dialog()
+
+    def _open_notifications_dialog(self) -> None:
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"{APP_NAME} — Notification Center")
+        dlg.resize(560, 440)
+        lay = QVBoxLayout(dlg)
+        lay.setSpacing(10)
+
+        hdr = QHBoxLayout()
+        title_lbl = QLabel("Recent Security, Backup & Update Alerts")
+        title_lbl.setStyleSheet("font-weight: 700; font-size: 13px;")
+        hdr.addWidget(title_lbl, 1)
+        b_read = QPushButton("Mark All Read")
+        b_read.setObjectName("SmallPillBtn")
+        b_clr = QPushButton("Clear All")
+        b_clr.setObjectName("SmallPillBtn")
+        hdr.addWidget(b_read)
+        hdr.addWidget(b_clr)
+        lay.addLayout(hdr)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        host = QWidget()
+        l_lay = QVBoxLayout(host)
+        l_lay.setContentsMargins(0, 2, 6, 2)
+        l_lay.setSpacing(8)
+        scroll.setWidget(host)
+        lay.addWidget(scroll, 1)
+
+        def _render() -> None:
+            while l_lay.count():
+                item = l_lay.takeAt(0)
+                if item.widget():
+                    item.widget().deleteLater()
+            if not self._notifications:
+                empty = QLabel("No notifications yet — all vault checks and events will appear here.")
+                empty.setObjectName("MutedLabel")
+                empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                l_lay.addWidget(empty)
+            else:
+                p = self.palette
+                for n in self._notifications:
+                    card = QFrame()
+                    card.setObjectName("SurfaceCard")
+                    cl = QHBoxLayout(card)
+                    cl.setContentsMargins(12, 9, 12, 9)
+                    cl.setSpacing(10)
+
+                    txt_col = QVBoxLayout()
+                    txt_col.setSpacing(2)
+                    dot = "● " if not n.get("read") else ""
+                    top = QLabel(f"{dot}{n['title']}  •  {n['timestamp']}")
+                    top.setStyleSheet("font-weight: 700; font-size: 12px;")
+                    msg = QLabel(n["message"])
+                    msg.setObjectName("MutedLabel")
+                    msg.setWordWrap(True)
+                    txt_col.addWidget(top)
+                    txt_col.addWidget(msg)
+                    cl.addLayout(txt_col, 1)
+
+                    act_k = str(n.get("action_key", ""))
+                    if act_k:
+                        b_act = QPushButton(n.get("action_label") or "Open")
+                        b_act.setObjectName("SmallPillBtn")
+                        b_act.clicked.connect(
+                            lambda _chk=False, k=act_k: (dlg.accept(), self._dispatch_notification_action(k))
+                        )
+                        cl.addWidget(b_act)
+                    l_lay.addWidget(card)
+            l_lay.addStretch(1)
+
+        def _mark_read() -> None:
+            for n in self._notifications:
+                n["read"] = True
+            self._update_notification_ui()
+            _render()
+
+        def _clear_all() -> None:
+            self._notifications.clear()
+            self._update_notification_ui()
+            _render()
+
+        b_read.clicked.connect(_mark_read)
+        b_clr.clicked.connect(_clear_all)
+        b_close = QPushButton("Close")
+        b_close.setObjectName("SecondaryBtn")
+        b_close.clicked.connect(dlg.accept)
+        lay.addWidget(b_close, 0, Qt.AlignmentFlag.AlignRight)
+
+        _render()
+        dlg.exec()
+        for n in self._notifications:
+            n["read"] = True
+        self._update_notification_ui()
 
     # ---- Desktop Menu Bar Actions & Dialogs ----
 
@@ -3335,25 +3724,56 @@ class SecureLockerWindow(QMainWindow):
         _refresh_status()
         dlg.exec()
 
+    def _apply_update_check_result(self, res: dict[str, Any], *, announce: bool = True) -> None:
+        self._latest_update_info = dict(res)
+        if res.get("update_available"):
+            ver = str(res.get("latest_version", ""))
+            self.btn_update_pill.setText(f" Update v{ver}")
+            self.btn_update_pill.show()
+            if announce:
+                self._set_footer(
+                    f"Update v{ver} available — click 'Update v{ver}' or Help -> Check for Updates.",
+                    tone="busy",
+                )
+                self._push_notification(
+                    f"Update v{ver} Available",
+                    f"New desktop release v{ver} ({_format_bytes(int(res.get('size_bytes', 0)))}) is ready to download and SHA-256 verify.",
+                    level="update",
+                    action_key="updates",
+                    action_label="Review Update",
+                    dedupe_key=f"app_update_{ver}",
+                    show_toast=not self.isHidden(),
+                    tray_popup=self.isHidden(),
+                )
+        else:
+            self.btn_update_pill.hide()
+
     def _open_updates_dialog(self) -> None:
         dlg = QDialog(self)
-        dlg.setWindowTitle(f"{APP_NAME} — Check for Application Updates")
-        dlg.setMinimumWidth(520)
+        dlg.setWindowTitle(f"{APP_NAME} — Application Updates & Release Channel")
+        dlg.setMinimumWidth(560)
         lay = QVBoxLayout(dlg)
         lay.setSpacing(10)
 
+        hdr = QHBoxLayout()
         ver_lbl = QLabel(f"Installed Version: v{APP_VERSION}")
         ver_lbl.setStyleSheet("font-weight: 700; font-size: 13px;")
-        lay.addWidget(ver_lbl)
+        hdr.addWidget(ver_lbl)
+        hdr.addStretch(1)
+        sec_badge = QLabel("TLS + SHA-256 Verified")
+        sec_badge.setObjectName("GreenBadge")
+        hdr.addWidget(sec_badge)
+        lay.addLayout(hdr)
 
         cfg = self.engine.store.load_settings()
         url_row = QHBoxLayout()
-        url_row.addWidget(QLabel("Manifest URL:"))
+        url_row.addWidget(QLabel("Update Feed:"))
         url_edit = QLineEdit(str(cfg.get("update_manifest_url", DEFAULT_UPDATE_MANIFEST_URL)))
         url_row.addWidget(url_edit, 1)
         lay.addLayout(url_row)
 
         status_lbl = QLabel("Click 'Check Now' to query release manifest (HTTPS + SHA-256 verified).")
+        status_lbl.setStyleSheet("font-weight: 600;")
         status_lbl.setWordWrap(True)
         lay.addWidget(status_lbl)
 
@@ -3362,18 +3782,30 @@ class SecureLockerWindow(QMainWindow):
         notes_lbl.setWordWrap(True)
         lay.addWidget(notes_lbl)
 
+        sha_row = QHBoxLayout()
+        sha_edit = QLineEdit()
+        sha_edit.setReadOnly(True)
+        sha_edit.setPlaceholderText("Expected SHA-256 checksum will appear here")
+        sha_edit.setFont(QFont(FONT_MONO, 8.5))
+        b_copy_sha = QPushButton("Copy SHA")
+        b_copy_sha.setObjectName("SmallPillBtn")
+        b_copy_sha.clicked.connect(lambda: self._copy_text(sha_edit.text(), "Update SHA-256"))
+        sha_row.addWidget(sha_edit, 1)
+        sha_row.addWidget(b_copy_sha)
+        lay.addLayout(sha_row)
+
         pbar = QProgressBar()
         pbar.setRange(0, 100)
         pbar.hide()
         lay.addWidget(pbar)
 
-        update_info: dict[str, Any] = {}
+        update_info: dict[str, Any] = dict(self._latest_update_info)
         active_thread: list[QThread] = []
 
         b_row = QHBoxLayout()
         b_check = QPushButton("Check Now")
         b_check.setObjectName("PrimaryBtn")
-        b_dl = QPushButton("Download && Verify Update")
+        b_dl = QPushButton("Download, Verify && Apply")
         b_dl.setObjectName("SecondaryBtn")
         b_dl.setEnabled(False)
         b_cls = QPushButton("Close")
@@ -3384,6 +3816,27 @@ class SecureLockerWindow(QMainWindow):
         b_row.addStretch(1)
         b_row.addWidget(b_cls)
         lay.addLayout(b_row)
+
+        def _render_result(res: dict[str, Any]) -> None:
+            update_info.clear()
+            update_info.update(res)
+            self._apply_update_check_result(res, announce=False)
+            if res.get("update_available"):
+                status_lbl.setText(
+                    f"Update available: v{res['latest_version']} "
+                    f"({_format_bytes(int(res.get('size_bytes', 0)))})"
+                )
+                notes_lbl.setText(res.get("release_notes") or "No release notes provided.")
+                sha_edit.setText(str(res.get("sha256", "")))
+                b_dl.setEnabled(bool(res.get("download_url") and res.get("sha256")))
+            elif res:
+                status_lbl.setText(f"You are running the latest version (v{APP_VERSION}).")
+                notes_lbl.setText(f"Checked UTC: {res.get('checked_utc', '')}")
+                sha_edit.clear()
+                b_dl.setEnabled(False)
+
+        if update_info:
+            _render_result(update_info)
 
         def _save_manifest_url() -> str:
             u = url_edit.text().strip() or DEFAULT_UPDATE_MANIFEST_URL
@@ -3397,7 +3850,7 @@ class SecureLockerWindow(QMainWindow):
             m_url = _save_manifest_url()
             b_check.setEnabled(False)
             b_dl.setEnabled(False)
-            status_lbl.setText("Checking update manifest...")
+            status_lbl.setText("Checking GitHub release manifest...")
 
             th = QThread(dlg)
             wk = _Worker(lambda: check_for_updates(APP_VERSION, manifest_url=m_url))
@@ -3408,18 +3861,9 @@ class SecureLockerWindow(QMainWindow):
                 th.quit()
                 th.wait()
                 b_check.setEnabled(True)
-                update_info.clear()
-                update_info.update(res)
+                _render_result(res)
                 if res.get("update_available"):
-                    status_lbl.setText(
-                        f"Update available: v{res['latest_version']} "
-                        f"({_format_bytes(int(res.get('size_bytes', 0)))}) — SHA-256 present"
-                    )
-                    notes_lbl.setText(res.get("release_notes") or "No release notes provided.")
-                    b_dl.setEnabled(bool(res.get("download_url") and res.get("sha256")))
-                else:
-                    status_lbl.setText(f"You are up to date (v{APP_VERSION}).")
-                    notes_lbl.setText(f"Checked UTC: {res.get('checked_utc', '')}")
+                    self._apply_update_check_result(res, announce=True)
 
             def _fail(msg: str) -> None:
                 th.quit()
@@ -3441,12 +3885,33 @@ class SecureLockerWindow(QMainWindow):
             b_check.setEnabled(False)
             b_dl.setEnabled(False)
             pbar.show()
-            pbar.setRange(0, 0)
+            pbar.setRange(0, 100)
+            pbar.setValue(0)
             status_lbl.setText("Downloading & verifying SHA-256 checksum...")
             upd_dir = self.engine.store.root / "updates"
 
+            bridge = _ProgressBridge(dlg)
+
+            def _on_prog(done_b: int, total_b: int) -> None:
+                if total_b > 0:
+                    pct = min(99, int(done_b * 100 / total_b))
+                    pbar.setRange(0, 100)
+                    pbar.setValue(pct)
+                    status_lbl.setText(
+                        f"Downloading: {_format_bytes(done_b)} / {_format_bytes(total_b)} ({pct}%)"
+                    )
+                else:
+                    pbar.setRange(0, 0)
+                    status_lbl.setText(f"Downloading: {_format_bytes(done_b)}...")
+
+            bridge.changed.connect(_on_prog)
+
             th = QThread(dlg)
-            wk = _Worker(lambda: download_and_verify_update(dl_url, sha, upd_dir))
+            wk = _Worker(
+                lambda: download_and_verify_update(
+                    dl_url, sha, upd_dir, progress_cb=bridge.changed.emit
+                )
+            )
             wk.moveToThread(th)
             th.started.connect(wk.run)
 
@@ -3457,20 +3922,16 @@ class SecureLockerWindow(QMainWindow):
                 pbar.setValue(100)
                 b_check.setEnabled(True)
                 status_lbl.setText(f"Verified SHA-256: {pkg_path.name}")
-                if pkg_path.suffix.lower() in (".exe", ".msi"):
-                    reply = QMessageBox.question(
-                        dlg,
-                        APP_NAME,
-                        f"Downloaded and verified {pkg_path.name}.\nLaunch installer and close SecureLocker now?",
-                    )
-                    if reply == QMessageBox.StandardButton.Yes:
-                        launch_verified_installer(pkg_path)
-                        dlg.accept()
-                        self._exit_application()
-                else:
-                    QMessageBox.information(
-                        dlg, APP_NAME, f"Verified update archive saved to:\n{pkg_path}"
-                    )
+                reply = QMessageBox.question(
+                    dlg,
+                    APP_NAME,
+                    f"Downloaded and SHA-256 verified {pkg_path.name}.\n"
+                    "Apply update and close SecureLocker now?",
+                )
+                if reply == QMessageBox.StandardButton.Yes:
+                    apply_verified_update(pkg_path)
+                    dlg.accept()
+                    self._exit_application()
 
             def _dl_fail(msg: str) -> None:
                 th.quit()
@@ -3478,6 +3939,7 @@ class SecureLockerWindow(QMainWindow):
                 pbar.hide()
                 b_check.setEnabled(True)
                 status_lbl.setText(f"Download/verification failed: {msg}")
+                self._push_notification("Update Verification Failed", msg, level="error")
 
             wk.finished.connect(_dl_done)
             wk.failed.connect(_dl_fail)
@@ -3495,6 +3957,7 @@ class SecureLockerWindow(QMainWindow):
             "Ctrl+1  —  Vault Workspace\n"
             "Ctrl+2  —  Pair 2FA Identity\n"
             "Ctrl+D  —  Deleted Files & 15-Day Backups\n"
+            "Ctrl+N  —  Notification Center\n"
             "Ctrl+O  —  Choose File to Lock\n"
             "Ctrl+Shift+O  —  Choose Folder to Lock\n"
             "Ctrl+U  —  Open .vlslock Container\n"
@@ -3513,7 +3976,7 @@ class SecureLockerWindow(QMainWindow):
             "• RFC 6238 2FA Google Authenticator with strict anti-replay\n"
             "• Windows NTFS Delete-Guard ACLs & 15-day shadow backup retention\n"
             "• Deleted Files Viewer with per-file selective restore\n"
-            "• Desktop Menu Bar, System Tray, Troubleshooter & Verified Updater",
+            "• Desktop Menu Bar, Notification Center, Toast Banners & Live Updater",
         )
 
     def _open_about_dialog(self) -> None:
@@ -3548,11 +4011,7 @@ class SecureLockerWindow(QMainWindow):
             s = self.engine.store.load_settings()
             s["last_update_check_epoch"] = time.time()
             self.engine.store.save_settings(s)
-            if res.get("update_available"):
-                self._set_footer(
-                    f"Update v{res['latest_version']} available — open Help -> Check for Updates.",
-                    tone="busy",
-                )
+            self._apply_update_check_result(res, announce=True)
 
         def _err(_msg: str) -> None:
             th.quit()

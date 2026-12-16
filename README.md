@@ -256,19 +256,19 @@ python -m pip install "pyinstaller>=6.0"
 python -B scripts/build_desktop.py
 ```
 
-Produces `dist/SecureLocker/SecureLocker.exe`, portable archive `dist/SecureLocker-Portable-v1.0.0-win64.zip`, `dist/SHA256SUMS.txt`, `dist/update-manifest.json`, and (when Inno Setup `ISCC.exe` is installed) `dist/SecureLockerSetup-v1.0.0.exe`.
+Produces `dist/SecureLocker/SecureLocker.exe`, portable archive `dist/SecureLocker-Portable-v1.0.1-win64.zip`, `dist/SHA256SUMS.txt`, `dist/update-manifest.json`, and (when Inno Setup `ISCC.exe` is installed) `dist/SecureLockerSetup-v1.0.1.exe`.
 
 ---
 
 ## ✅ Verification & CI/CD Guardrails
 
-Run the full adversarial security, desktop shell, and UI test suite (`29` test cases):
+Run the full adversarial security, desktop shell, and UI test suite (`30` test cases):
 
 ```powershell
 python -B -m unittest discover -s tests -p "test_*.py" -v
 ```
 
-GitHub Actions ([vault-safety.yml](.github/workflows/vault-safety.yml) and [release-desktop.yml](.github/workflows/release-desktop.yml)) runs all `29` tests on `windows-latest`, guards against committed `*.vlslock` / `LOCKED_README.txt` / `*.lnk` / `*.dpapi` / build artifacts, builds & smoke-tests `SecureLocker.exe`, and publishes tagged `v*.*.*` desktop installers with `update-manifest.json`.
+GitHub Actions ([vault-safety.yml](.github/workflows/vault-safety.yml) and [release-desktop.yml](.github/workflows/release-desktop.yml)) runs all `30` tests on `windows-latest`, guards against committed `*.vlslock` / `LOCKED_README.txt` / `*.lnk` / `*.dpapi` / build artifacts, builds & smoke-tests `SecureLocker.exe`, and publishes tagged `v*.*.*` desktop installers with `update-manifest.json`.
 
 ---
 

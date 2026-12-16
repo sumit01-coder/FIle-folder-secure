@@ -426,19 +426,57 @@ QMessageBox QPushButton:hover {{
 QMenuBar {{
     background-color: {p.bg_card};
     color: {p.text_primary};
+    border: none;
     border-bottom: 1px solid {p.border_subtle};
-    padding: 3px 10px;
+    border-radius: 0px;
+    padding: 3px 14px;
+    spacing: 4px;
+    min-height: 28px;
     font-size: 12px;
     font-weight: 500;
 }}
 QMenuBar::item {{
     background: transparent;
-    padding: 4px 10px;
+    border: none;
+    padding: 5px 11px;
+    margin: 2px 1px;
     border-radius: 6px;
+    color: {p.text_secondary};
 }}
-QMenuBar::item:selected {{
+QMenuBar::item:selected, QMenuBar::item:pressed {{
     background-color: {p.accent_soft_bg};
     color: {p.accent_soft_fg};
+}}
+QFrame#ToastBanner {{
+    background-color: {p.bg_card};
+    border: 1px solid {p.border_strong};
+    border-radius: 12px;
+}}
+QFrame#ToastBanner[level="warn"] {{
+    background-color: {p.amber_pill_bg};
+    border: 1px solid {p.amber_pill_fg};
+}}
+QFrame#ToastBanner[level="error"] {{
+    background-color: {p.red_pill_bg};
+    border: 1px solid {p.red_pill_fg};
+}}
+QFrame#ToastBanner[level="success"] {{
+    background-color: {p.bg_card};
+    border: 1.5px solid {p.green_pill_fg};
+}}
+QPushButton#UpdatePillBtn {{
+    background-color: {p.green_pill_bg};
+    color: {p.green_pill_fg};
+    border: 1px solid {p.green_pill_fg};
+    border-radius: 9px;
+    padding: 5px 11px;
+    font-size: 11.5px;
+    font-weight: 700;
+}}
+QPushButton#UpdatePillBtn:hover {{
+    background-color: {p.accent_soft_bg};
+    color: {p.accent_soft_fg};
+    border-color: {p.accent_primary};
 }}
 QMenu {{
     background-color: {p.bg_card};

@@ -80,6 +80,24 @@ class DesktopShellAndMenubarTests(unittest.TestCase):
             self.assertTrue(saved["auto_check_updates"])
             self.assertEqual(saved["theme"], "dark")
 
+            # Notification Center, Toast Banner & Update Ready pill
+            win._push_notification(
+                "Test Alert",
+                "Notification center check.",
+                level="warn",
+                action_key="backups",
+                action_label="View",
+            )
+            self.assertEqual(win.btn_notifications.text().strip(), "1")
+            self.assertTrue(win.toast_banner.isVisibleTo(win) or not win.toast_banner.isHidden())
+            win._apply_update_check_result(
+                {"update_available": True, "latest_version": "1.2.0", "size_bytes": 1024},
+                announce=True,
+            )
+            self.assertFalse(win.btn_update_pill.isHidden())
+            self.assertIn("1.2.0", win.btn_update_pill.text())
+            self.assertEqual(win.btn_notifications.text().strip(), "2")
+
             # Cleanly reset minimize_to_tray and force close window
             win.chk_minimize_tray.setChecked(False)
             qt_app.processEvents()

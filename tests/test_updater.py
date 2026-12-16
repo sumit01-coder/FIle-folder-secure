@@ -10,14 +10,17 @@ import sys
 import tempfile
 import threading
 import unittest
+import zipfile
 
 sys.dont_write_bytecode = True
 
 from secure_locker.exceptions import TamperError, ValidationError
 from secure_locker.updater import (
+    apply_verified_update,
     check_for_updates,
     download_and_verify_update,
     is_newer_version,
+    stage_portable_zip_update,
 )
 
 
@@ -91,6 +94,24 @@ class UpdaterTests(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_portable_zip_staging_zipslip_block_and_apply(self) -> None:
+        zip_path = self.root / "SecureLocker-Portable.zip"
+        with zipfile.ZipFile(zip_path, "w") as zf:
+            zf.writestr("SecureLocker/SecureLocker.exe", b"MZ-PORTABLE")
+
+        res = apply_verified_update(
+            zip_path, target_dir=self.root / "install_dir", launch_helper=False
+        )
+        self.assertEqual(res["mode"], "portable_zip")
+        self.assertTrue((Path(res["staging"]) / "SecureLocker.exe").is_file())
+        self.assertTrue(Path(res["helper_script"]).is_file())
+
+        evil_zip = self.root / "evil_zipslip.zip"
+        with zipfile.ZipFile(evil_zip, "w") as zf:
+            zf.writestr("../escape.txt", b"evil")
+        with self.assertRaises(TamperError):
+            stage_portable_zip_update(evil_zip, self.root / "evil_stage")
 
 
 if __name__ == "__main__":
