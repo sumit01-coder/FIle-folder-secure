@@ -583,11 +583,14 @@ class SecureLockerWindow(QMainWindow):
         self._pending_recovery: PendingRecovery | None = None
         self._vault_entries: list[dict[str, Any]] = []
         self._deleted_entries: list[dict[str, Any]] = []
+        self._all_deleted_entries: list[dict[str, Any]] = []
         self._snapshot_entries: list[dict[str, Any]] = []
         self._notifications: list[dict[str, Any]] = []
         self._last_deleted_alert_count = 0
         self._latest_update_info: dict[str, Any] = {}
         self._vault_map: dict[str, str] = {}
+        self._combo_record_map: dict[str, dict[str, Any]] = {}
+        self._syncing_vault_combo = False
         self._timeline_pref: str = str(
             self.engine.store.load_settings().get("timeline_tz", "system")
         )
@@ -1301,9 +1304,16 @@ class SecureLockerWindow(QMainWindow):
         self.backup_search_edit.setPlaceholderText("Filter deleted files or vault name...")
         self.backup_search_edit.textChanged.connect(lambda _t: self._populate_backups_views())
 
+        self.deleted_status_filter = QComboBox()
+        self.deleted_status_filter.addItem("Still Deleted (Active)", "still_deleted")
+        self.deleted_status_filter.addItem("Recovered History", "recovered")
+        self.deleted_status_filter.addItem("All Items", "all")
+        self.deleted_status_filter.currentIndexChanged.connect(lambda _i: self._populate_backups_views())
+
         bar.addWidget(self.btn_tab_deleted)
         bar.addWidget(self.btn_tab_snapshots)
         bar.addWidget(self.backup_search_edit, 1)
+        bar.addWidget(self.deleted_status_filter)
         lay.addLayout(bar)
 
         self.backup_stack = QStackedWidget()
@@ -1311,7 +1321,7 @@ class SecureLockerWindow(QMainWindow):
         # Tab 0: Deleted Files Table
         self.deleted_table = QTableWidget(0, 6)
         self.deleted_table.setHorizontalHeaderLabels(
-            ["File / Folder Path", "Vault", "Size", "Deletion Reason", "TTL", "Restore"]
+            ["File / Folder Path", "Vault", "Size", "Recovery Status", "TTL", "Action"]
         )
         self.deleted_table.verticalHeader().setVisible(False)
         self.deleted_table.setShowGrid(False)
@@ -1369,7 +1379,7 @@ class SecureLockerWindow(QMainWindow):
         l0 = QLabel("Vault label")
         l0.setFixedWidth(120)
         self.pair_label_edit = QLineEdit()
-        self.pair_label_edit.setPlaceholderText("e.g., Project Documents")
+        self.pair_label_edit.setPlaceholderText("e.g., My Primary 2FA Identity")
         r0.addWidget(l0)
         r0.addWidget(self.pair_label_edit, 1)
         form.addLayout(r0)
@@ -1730,9 +1740,18 @@ class SecureLockerWindow(QMainWindow):
         return page
 
     def _build_settings_page(self) -> QWidget:
+        outer = QWidget()
+        outer_lay = QVBoxLayout(outer)
+        outer_lay.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setStyleSheet("QScrollArea { background: transparent; }")
+
         page = QWidget()
+        page.setStyleSheet("background: transparent;")
         lay = QVBoxLayout(page)
-        lay.setContentsMargins(20, 18, 20, 18)
+        lay.setContentsMargins(20, 18, 20, 22)
         lay.setSpacing(12)
 
         t = QLabel("Settings & Shortcuts")
@@ -1921,7 +1940,9 @@ class SecureLockerWindow(QMainWindow):
         row.addStretch(1)
         lay.addLayout(row)
         lay.addStretch(1)
-        return page
+        scroll.setWidget(page)
+        outer_lay.addWidget(scroll, 1)
+        return outer
 
     def _build_right_inspector(self) -> QWidget:
         col = QWidget()
@@ -1984,7 +2005,8 @@ class SecureLockerWindow(QMainWindow):
         lbl_v = QLabel("Vault")
         lbl_v.setFixedWidth(74)
         self.vault_combo = QComboBox()
-        self.vault_combo.setPlaceholderText("Pair a vault first...")
+        self.vault_combo.setPlaceholderText("Pair 2FA first or pick target...")
+        self.vault_combo.activated.connect(self._on_vault_combo_activated)
         r_v.addWidget(lbl_v)
         r_v.addWidget(self.vault_combo, 1)
         a_lay.addLayout(r_v)
@@ -2560,35 +2582,49 @@ class SecureLockerWindow(QMainWindow):
     def _refresh_vaults(self, select_vault_id: str | None = None) -> None:
         self._vault_entries = self.engine.list_vaults()
         self._snapshot_entries = self.engine.list_backups()
-        self._deleted_entries = self.engine.list_deleted_files()
+        self._deleted_entries = self.engine.list_deleted_files(include_recovered=False)
+        self._all_deleted_entries = self.engine.list_deleted_files(include_recovered=True)
         self._vault_map.clear()
+        self._combo_record_map.clear()
 
-        current_text = self.vault_combo.currentText()
-        self.vault_combo.clear()
-        target_idx = -1
-        needs_rec = 0
+        self._syncing_vault_combo = True
+        try:
+            current_text = self.vault_combo.currentText()
+            self.vault_combo.clear()
+            target_idx = -1
+            needs_rec = 0
 
-        for idx, item in enumerate(self._vault_entries):
-            vid = item["vault_id"]
-            label = item.get("label") or vid
-            dpapi_ok = bool(item.get("dpapi_state_present"))
-            if not dpapi_ok:
-                needs_rec += 1
-            disp = f"{label} ({'Ready' if dpapi_ok else 'Needs Recovery'})"
-            # Disambiguate duplicate labels
-            if disp in self._vault_map:
-                disp = f"{label} [{vid[-6:]}]"
-            self._vault_map[disp] = vid
-            self.vault_combo.addItem(disp)
-            if select_vault_id and vid == select_vault_id:
-                target_idx = idx
+            for idx, item in enumerate(self._vault_entries):
+                vid = item["vault_id"]
+                rec_id = str(item.get("record_id") or vid)
+                label = item.get("label") or vid
+                mode = item.get("mode") or ""
+                status = item.get("status") or "paired"
+                dpapi_ok = bool(item.get("dpapi_state_present"))
+                if not dpapi_ok:
+                    needs_rec += 1
+                mode_tag = "File" if mode == "file" else ("Folder" if mode == "folder" else "2FA Key")
+                state_tag = status.capitalize() if dpapi_ok else "Needs Recovery"
+                disp = f"{label} ({mode_tag} • {state_tag})" if mode else f"{label} ({'Ready' if dpapi_ok else 'Needs Recovery'})"
+                if disp in self._vault_map:
+                    disp = f"{label} [{rec_id[-6:]}]"
+                self._vault_map[disp] = vid
+                self._combo_record_map[disp] = item
+                self.vault_combo.addItem(disp)
+                if select_vault_id and (rec_id == select_vault_id or vid == select_vault_id):
+                    target_idx = idx
 
-        if target_idx >= 0:
-            self.vault_combo.setCurrentIndex(target_idx)
-        elif current_text in self._vault_map:
-            self.vault_combo.setCurrentText(current_text)
-        elif self.vault_combo.count() > 0:
-            self.vault_combo.setCurrentIndex(0)
+            if target_idx >= 0:
+                self.vault_combo.setCurrentIndex(target_idx)
+            elif current_text in self._vault_map:
+                self.vault_combo.setCurrentText(current_text)
+            elif self.vault_combo.count() > 0:
+                self.vault_combo.setCurrentIndex(0)
+        finally:
+            self._syncing_vault_combo = False
+
+        if self._target_path and Path(self._target_path).exists():
+            self._sync_combo_for_active_target(Path(self._target_path))
 
         total = len(self._vault_entries)
         favs = sum(1 for v in self._vault_entries if v.get("favorite"))
@@ -2626,7 +2662,9 @@ class SecureLockerWindow(QMainWindow):
             (v.get("last_verified_utc", "") for v in self._vault_entries), default=""
         )
         self.sec_verified_lbl.setText(
-            f"Verified: {_format_modified(latest_ver)}" if latest_ver else "Local DPAPI sealed"
+            f"Verified: {_format_modified(latest_ver, self._timeline_pref)}"
+            if latest_ver
+            else "Local DPAPI sealed"
         )
         if self.tray_icon is not None:
             tip = (
@@ -2753,10 +2791,11 @@ class SecureLockerWindow(QMainWindow):
                 nc_lay.addWidget(star_lbl)
             self.vault_table.setCellWidget(r_idx, 0, name_cell)
 
-            # Store vid in hidden item on col 1
+            # Store record_id in hidden item on col 1
+            rec_id = str(item.get("record_id") or vid)
             type_str = "Folder" if mode == "folder" else ("File" if mode == "file" else "Vault")
             type_item = QTableWidgetItem(type_str)
-            type_item.setData(Qt.ItemDataRole.UserRole, vid)
+            type_item.setData(Qt.ItemDataRole.UserRole, rec_id)
             self.vault_table.setItem(r_idx, 1, type_item)
 
             size_str = f"{entry_cnt} items" if (mode == "folder" and entry_cnt) else _format_bytes(size_b)
@@ -2834,23 +2873,31 @@ class SecureLockerWindow(QMainWindow):
         type_item = self.vault_table.item(row, 1)
         if not type_item:
             return
-        vid = type_item.data(Qt.ItemDataRole.UserRole)
-        entry = next((v for v in self._vault_entries if v["vault_id"] == vid), None)
+        rec_or_vid = type_item.data(Qt.ItemDataRole.UserRole)
+        entry = next(
+            (
+                v
+                for v in self._vault_entries
+                if v.get("record_id") == rec_or_vid or v["vault_id"] == rec_or_vid
+            ),
+            None,
+        )
         if not entry:
             return
-        self._select_vault_in_combo(vid)
+        self._select_vault_in_combo(str(entry.get("record_id") or entry["vault_id"]))
         candidate = entry.get("container_path") or entry.get("target_path") or ""
         if candidate and Path(candidate).exists():
             self.set_target_path(candidate)
         elif entry.get("backup_exists") and entry.get("backup_path"):
             self.set_target_path(entry["backup_path"])
             self._set_footer(
-                f"Original path missing — loaded shadow backup for {entry.get('label', vid)}.",
+                f"Original path missing — loaded shadow backup for {entry.get('label', rec_or_vid)}.",
                 tone="busy",
             )
 
     def _show_row_menu(self, entry: dict[str, Any], anchor: QPushButton) -> None:
         vid = entry["vault_id"]
+        rec_id = str(entry.get("record_id") or vid)
         menu = QMenu(self)
         act_load = menu.addAction("Load into action panel")
         act_deleted = None
@@ -2867,26 +2914,26 @@ class SecureLockerWindow(QMainWindow):
 
         chosen = menu.exec(anchor.mapToGlobal(anchor.rect().bottomLeft()))
         if chosen == act_load:
-            self._select_vault_in_combo(vid)
+            self._select_vault_in_combo(rec_id)
             cand = entry.get("container_path") or entry.get("target_path") or ""
             if cand and Path(cand).exists():
                 self.set_target_path(cand)
             elif entry.get("backup_exists") and entry.get("backup_path"):
                 self.set_target_path(entry["backup_path"])
         elif act_deleted is not None and chosen == act_deleted:
-            self.backup_search_edit.setText(entry.get("label") or vid)
+            self.backup_search_edit.setText(entry.get("label") or rec_id)
             self._switch_backup_tab(0)
             self._navigate("backups")
         elif act_restore is not None and chosen == act_restore:
-            self._select_vault_in_combo(vid)
+            self._select_vault_in_combo(rec_id)
             self.set_target_path(entry["backup_path"])
             self.pass_box.edit.setFocus()
             self._set_footer(
                 "Shadow backup loaded — enter passphrase + 6-digit 2FA and click Unlock Vault."
             )
         elif chosen == act_fav:
-            self.engine.store.set_favorite(vid, not bool(entry.get("favorite")))
-            self._refresh_vaults(select_vault_id=vid)
+            self.engine.store.set_favorite(rec_id, not bool(entry.get("favorite")))
+            self._refresh_vaults(select_vault_id=rec_id)
         elif chosen == act_open:
             cand = (
                 entry.get("container_path")
@@ -2897,11 +2944,67 @@ class SecureLockerWindow(QMainWindow):
             if cand and Path(cand).exists() and os.name == "nt":
                 subprocess.Popen(["explorer", "/select,", str(Path(cand).resolve())])
 
-    def _select_vault_in_combo(self, vid: str) -> None:
-        for disp, mapped in self._vault_map.items():
-            if mapped == vid:
-                self.vault_combo.setCurrentText(disp)
+    def _select_vault_in_combo(self, rec_or_vid: str) -> None:
+        self._syncing_vault_combo = True
+        try:
+            for disp, entry in self._combo_record_map.items():
+                if entry.get("record_id") == rec_or_vid or entry.get("vault_id") == rec_or_vid:
+                    self.vault_combo.setCurrentText(disp)
+                    return
+            for disp, mapped_vid in self._vault_map.items():
+                if mapped_vid == rec_or_vid:
+                    self.vault_combo.setCurrentText(disp)
+                    return
+        finally:
+            self._syncing_vault_combo = False
+
+    def _on_vault_combo_activated(self, _index: int) -> None:
+        if self._syncing_vault_combo:
+            return
+        disp = self.vault_combo.currentText()
+        entry = self._combo_record_map.get(disp)
+        if not entry:
+            return
+        cand = entry.get("container_path") or entry.get("target_path") or entry.get("backup_path") or ""
+        if cand and Path(cand).exists():
+            self.set_target_path(cand)
+            self._set_footer(f"Selected vault '{entry.get('label', '')}' for lock/unlock/verify.")
+
+    def _sync_combo_for_active_target(self, p: Path) -> None:
+        """Select matching record in Vault dropdown, or display target's own name cleanly for new locks."""
+        match = self.engine.store.find_entry_for_path(p)
+        if match is not None:
+            rec_key, entry = match
+            if any(v.get("record_id") == rec_key for v in self._vault_entries):
+                self._select_vault_in_combo(rec_key)
                 return
+            self._select_vault_in_combo(str(entry.get("vault_id") or rec_key))
+            return
+
+        if p.name.endswith(CONTAINER_EXT):
+            return
+
+        # Brand-new file or folder not locked before -> update Vault name dynamically to target's name
+        base_vid = self._selected_vault_id()
+        if not base_vid and self._vault_entries:
+            base_vid = str(self._vault_entries[0]["vault_id"])
+        if not base_vid:
+            return
+
+        mode_lbl = "File" if p.is_file() else "Folder"
+        transient_disp = f"{p.name} ({mode_lbl} • New Lock)"
+        self._syncing_vault_combo = True
+        try:
+            for i in range(self.vault_combo.count() - 1, -1, -1):
+                txt = self.vault_combo.itemText(i)
+                if txt.endswith("• New Lock)"):
+                    self.vault_combo.removeItem(i)
+                    self._vault_map.pop(txt, None)
+            self._vault_map[transient_disp] = base_vid
+            self.vault_combo.insertItem(0, transient_disp)
+            self.vault_combo.setCurrentIndex(0)
+        finally:
+            self._syncing_vault_combo = False
 
     def _refresh_activity(self) -> None:
         items = self.engine.store.load_activity()
@@ -2938,23 +3041,21 @@ class SecureLockerWindow(QMainWindow):
             self.rec_container_edit.setText(str(p))
             try:
                 info = self.engine.inspect_container(p)
-                self._select_vault_in_combo(info["vault_id"])
+                self._select_vault_in_combo(
+                    info.get("record_id") or info["vault_id"]
+                )
             except Exception:
                 pass
         elif p.is_file():
             self._target_kind = "file"
             self.drop_badge.setText("Single File")
             self.drop_badge.setObjectName("NeutralBadge")
-            matched = self.engine.store.find_vault_for_path(p)
-            if matched:
-                self._select_vault_in_combo(matched)
+            self._sync_combo_for_active_target(p)
         elif p.is_dir():
             self._target_kind = "folder"
             self.drop_badge.setText("Folder")
             self.drop_badge.setObjectName("NeutralBadge")
-            matched = self.engine.store.find_vault_for_path(p)
-            if matched:
-                self._select_vault_in_combo(matched)
+            self._sync_combo_for_active_target(p)
             if not self.pair_label_edit.text().strip():
                 self.pair_label_edit.setText(p.name or str(p))
         else:
@@ -3226,10 +3327,25 @@ class SecureLockerWindow(QMainWindow):
             return
         p = self.palette
         q = self.backup_search_edit.text().strip().lower()
+        status_mode = (
+            str(self.deleted_status_filter.currentData() or "still_deleted")
+            if hasattr(self, "deleted_status_filter")
+            else "still_deleted"
+        )
+
+        source_deleted = (
+            self._deleted_entries
+            if status_mode == "still_deleted"
+            else (
+                [d for d in self._all_deleted_entries if d.get("recovery_state") == "recovered"]
+                if status_mode == "recovered"
+                else self._all_deleted_entries
+            )
+        )
 
         del_rows = [
             d
-            for d in self._deleted_entries
+            for d in source_deleted
             if not q
             or q in str(d.get("rel_path", "")).lower()
             or q in str(d.get("label", "")).lower()
@@ -3243,33 +3359,45 @@ class SecureLockerWindow(QMainWindow):
             or q in str(s.get("vault_id", "")).lower()
         ]
 
-        self.btn_tab_deleted.setText(f"Deleted Files ({len(del_rows)})")
+        active_del_count = len(self._deleted_entries)
+        self.btn_tab_deleted.setText(f"Deleted Files ({active_del_count})")
         self.btn_tab_snapshots.setText(f"15-Day Snapshots ({len(snap_rows)})")
 
-        # Populate Deleted Files Table
+        # Populate Deleted / Recovered Files Table
         self.deleted_table.setRowCount(0)
         self.deleted_table.setRowCount(len(del_rows))
         for idx, d in enumerate(del_rows):
             self.deleted_table.setRowHeight(idx, 40)
+            is_rec = d.get("recovery_state") == "recovered"
             path_item = QTableWidgetItem(str(d.get("rel_path", "")))
-            path_item.setFlags(path_item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            path_item.setCheckState(Qt.CheckState.Unchecked)
-            path_item.setToolTip(str(d.get("original_path", "")))
+            if not is_rec:
+                path_item.setFlags(path_item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                path_item.setCheckState(Qt.CheckState.Unchecked)
+            path_item.setToolTip(
+                f"Recovered at: {d.get('restored_to') or d.get('original_path', '')}"
+                if is_rec
+                else str(d.get("original_path", ""))
+            )
             path_item.setData(Qt.ItemDataRole.UserRole, d)
             self.deleted_table.setItem(idx, 0, path_item)
             self.deleted_table.setItem(idx, 1, QTableWidgetItem(str(d.get("label", d["vault_id"]))))
             self.deleted_table.setItem(
                 idx, 2, QTableWidgetItem(_format_bytes(int(d.get("size_bytes", 0))))
             )
-            reason_item = QTableWidgetItem(str(d.get("reason", "Deleted")))
-            reason_item.setForeground(QColor(p.amber_pill_fg))
+            status_txt = (
+                f"✓ {d.get('reason', 'Recovered')}"
+                if is_rec
+                else f"● Still Deleted — {d.get('reason', 'Deleted')}"
+            )
+            reason_item = QTableWidgetItem(status_txt)
+            reason_item.setForeground(QColor(p.green_pill_fg if is_rec else p.amber_pill_fg))
             self.deleted_table.setItem(idx, 3, reason_item)
             days_left = int(d.get("days_remaining", 0))
-            ttl_item = QTableWidgetItem(f"{days_left}d left")
-            ttl_item.setForeground(QColor(p.green_pill_fg if days_left > 3 else p.amber_pill_fg))
+            ttl_item = QTableWidgetItem("Restored" if is_rec else f"{days_left}d left")
+            ttl_item.setForeground(QColor(p.green_pill_fg if (is_rec or days_left > 3) else p.amber_pill_fg))
             self.deleted_table.setItem(idx, 4, ttl_item)
 
-            btn_rest = QPushButton("Restore")
+            btn_rest = QPushButton("Restore Copy" if is_rec else "Restore")
             btn_rest.setObjectName("SmallPillBtn")
             btn_rest.setCursor(Qt.CursorShape.PointingHandCursor)
             btn_rest.clicked.connect(lambda _chk=False, entry=d: self._on_restore_deleted_entry(entry))
@@ -3349,6 +3477,38 @@ class SecureLockerWindow(QMainWindow):
         return pw_box.edit.text(), otp_in.text().strip()
 
     def _on_restore_deleted_entry(self, entry: dict[str, Any]) -> None:
+        orig_p = Path(str(entry.get("original_path", "")))
+        custom_dest: str | None = None
+        if entry.get("original_path") and orig_p.is_file():
+            box = QMessageBox(self)
+            box.setWindowTitle(APP_NAME)
+            box.setIcon(QMessageBox.Icon.Question)
+            box.setText(f"'{entry['rel_path']}' already exists on disk.")
+            box.setInformativeText(
+                f"Existing file: {orig_p}\n\n"
+                "You can mark it as Recovered (automatically removed from Deleted), or restore a copy to a different folder."
+            )
+            b_mark = box.addButton("Mark Recovered && Remove", QMessageBox.ButtonRole.AcceptRole)
+            b_copy = box.addButton("Restore Copy to Folder...", QMessageBox.ButtonRole.ActionRole)
+            box.addButton(QMessageBox.StandardButton.Cancel)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked == b_mark:
+                self.engine.mark_recovered(
+                    snapshot_id=str(entry["snapshot_id"]),
+                    rel_paths={str(entry["rel_path"])},
+                    restored_to=str(orig_p),
+                )
+                self._refresh_vaults(select_vault_id=str(entry.get("record_id") or entry["vault_id"]))
+                self._set_footer(f"Marked '{entry['rel_path']}' as recovered and removed from active Deleted list.")
+                return
+            if clicked != b_copy:
+                return
+            chosen_dir = QFileDialog.getExistingDirectory(self, "Choose Folder to Restore Copy Into")
+            if not chosen_dir:
+                return
+            custom_dest = chosen_dir
+
         creds = self._prompt_auth_dialog(
             "Restore Deleted File",
             f"Restore '{entry['rel_path']}' from encrypted 15-day backup snapshot "
@@ -3358,20 +3518,27 @@ class SecureLockerWindow(QMainWindow):
             return
         pw, otp = creds
         vid = str(entry["vault_id"])
+        rec_id = str(entry.get("record_id") or vid)
         snap_id = str(entry["snapshot_id"])
         only = [str(entry["rel_path"])]
 
         def _do():
             return self.engine.restore_from_backup(
-                vid, passphrase=pw, otp_code=otp, snapshot_id=snap_id, only_paths=only
+                vid,
+                passphrase=pw,
+                otp_code=otp,
+                snapshot_id=snap_id,
+                record_id=rec_id,
+                only_paths=only,
+                dest_dir=custom_dest,
             )
 
         def _done(res: dict[str, Any]) -> None:
-            self._refresh_vaults(select_vault_id=vid)
+            self._refresh_vaults(select_vault_id=rec_id)
             self._refresh_activity()
-            self._set_footer(f"Restored '{entry['rel_path']}' to {res['restored_path']}.")
+            self._set_footer(f"Recovered '{entry['rel_path']}' to {res['restored_path']}.")
             self._push_notification(
-                "Deleted File Restored",
+                "File Recovered & Removed from Deleted",
                 f"Restored '{entry['rel_path']}' (100% SHA-256 & AES-GCM verified) to {res['restored_path']}.",
                 level="success",
             )
@@ -3413,12 +3580,12 @@ class SecureLockerWindow(QMainWindow):
             )
 
         def _done(res: dict[str, Any]) -> None:
-            self._refresh_vaults(select_vault_id=vid)
+            self._refresh_vaults(select_vault_id=res.get("record_id") or vid)
             self._refresh_activity()
-            self._set_footer(f"Restored {len(paths)} deleted file(s) to {res['restored_path']}.")
+            self._set_footer(f"Recovered {len(paths)} file(s) to {res['restored_path']}.")
             self._push_notification(
-                "Deleted Files Restored",
-                f"Restored {len(paths)} deleted file(s) cleanly to {res['restored_path']}.",
+                "Deleted Files Recovered",
+                f"Restored {len(paths)} file(s) cleanly and moved out of active Deleted list.",
                 level="success",
             )
 
@@ -3434,15 +3601,16 @@ class SecureLockerWindow(QMainWindow):
             return
         pw, otp = creds
         vid = str(rec["vault_id"])
+        rec_id = str(rec.get("record_id") or vid)
         snap_id = str(rec["snapshot_id"])
 
         def _do():
             return self.engine.restore_from_backup(
-                vid, passphrase=pw, otp_code=otp, snapshot_id=snap_id
+                vid, passphrase=pw, otp_code=otp, snapshot_id=snap_id, record_id=rec_id
             )
 
         def _done(res: dict[str, Any]) -> None:
-            self._refresh_vaults(select_vault_id=vid)
+            self._refresh_vaults(select_vault_id=rec_id)
             self._refresh_activity()
             self._set_footer(f"100% restored to {res['restored_path']}.")
             self._push_notification(
@@ -3809,7 +3977,7 @@ class SecureLockerWindow(QMainWindow):
         def _done(res: dict[str, Any]) -> None:
             self.pass_box.edit.clear()
             self.set_target_path(res["container_path"])
-            self._refresh_vaults(select_vault_id=res["vault_id"])
+            self._refresh_vaults(select_vault_id=res.get("record_id") or res["vault_id"])
             self._refresh_activity()
             guard_note = "Delete-Guard ON" if res.get("delete_guard") else "Delete-Guard OFF"
             backup_note = "Shadow Backup Saved" if res.get("backup_path") else "No Backup"
@@ -3859,7 +4027,7 @@ class SecureLockerWindow(QMainWindow):
             self.pass_box.edit.clear()
             self.otp_edit.clear()
             self.set_target_path(res["restored_path"])
-            self._refresh_vaults(select_vault_id=res["vault_id"])
+            self._refresh_vaults(select_vault_id=res.get("record_id") or res["vault_id"])
             self._refresh_activity()
             self._set_footer(f"Unlocked to {res['restored_path']}.")
             self._push_notification(
@@ -3887,7 +4055,7 @@ class SecureLockerWindow(QMainWindow):
 
         def _done(res: dict[str, Any]) -> None:
             self.otp_edit.clear()
-            self._refresh_vaults(select_vault_id=res["vault_id"])
+            self._refresh_vaults(select_vault_id=res.get("record_id") or res["vault_id"])
             self._refresh_activity()
             self._set_footer(
                 f"Verified {res['chunk_count']} chunks • SHA-256 {res['manifest_sha256'][:12]}..."

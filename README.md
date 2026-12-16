@@ -248,6 +248,7 @@ file-folder-locker-project/
     ├── test_desktop_shell_and_menubar.py # Menu Bar, .ico header, SingleInstance IPC, build
     ├── test_ui_responsiveness_and_bugs.py # Async QThread retention, dialogs & menu guards
     ├── test_timeline_applock_and_updater_ux.py # Live IST/System timeline, 4/6-digit PIN & updater UX
+    ├── test_named_vaults_and_recovery_intel.py # Per-target vault names & intelligent recovery state
     └── test_gui_and_shortcuts.py         # PySide6 UI, QR matrix, .lnk shortcuts, CLI
 ```
 
@@ -260,21 +261,21 @@ python -m pip install "pyinstaller>=6.0"
 python -B scripts/build_desktop.py
 ```
 
-Produces `dist/SecureLocker/SecureLocker.exe` (with embedded multi-res DIB/PNG shield icon & Windows `VERSIONINFO`), portable archive `dist/SecureLocker-Portable-v1.0.4-win64.zip`, `dist/SHA256SUMS.txt`, `dist/update-manifest.json`, and (when Inno Setup `ISCC.exe` is installed) `dist/SecureLockerSetup-v1.0.4.exe`.
+Produces `dist/SecureLocker/SecureLocker.exe` (with embedded multi-res DIB/PNG shield icon & Windows `VERSIONINFO`), portable archive `dist/SecureLocker-Portable-v1.0.5-win64.zip`, `dist/SHA256SUMS.txt`, `dist/update-manifest.json`, and (when Inno Setup `ISCC.exe` is installed) `dist/SecureLockerSetup-v1.0.5.exe`.
 
-> **Authenticode Signing & Windows SmartScreen Note:** Releases publish exact `SHA-256` checksums in `SHA256SUMS.txt` alongside full PE `VERSIONINFO` metadata. Optional CI Authenticode signing runs automatically in [release-desktop.yml](.github/workflows/release-desktop.yml) whenever repository secrets `SIGNING_PFX_BASE64` and `SIGNING_PFX_PASSWORD` are configured with a trusted Code Signing Certificate. Unsigned community builds trigger Windows Defender SmartScreen until signed by a trusted CA — always verify `Get-FileHash SecureLockerSetup-v1.0.4.exe -Algorithm SHA256` against `SHA256SUMS.txt` before choosing **More info -> Run anyway**.
+> **Authenticode Signing & Windows SmartScreen Note:** Releases publish exact `SHA-256` checksums in `SHA256SUMS.txt` alongside full PE `VERSIONINFO` metadata. Optional CI Authenticode signing runs automatically in [release-desktop.yml](.github/workflows/release-desktop.yml) whenever repository secrets `SIGNING_PFX_BASE64` and `SIGNING_PFX_PASSWORD` are configured with a trusted Code Signing Certificate. Unsigned community builds trigger Windows Defender SmartScreen until signed by a trusted CA — always verify `Get-FileHash SecureLockerSetup-v1.0.5.exe -Algorithm SHA256` against `SHA256SUMS.txt` before choosing **More info -> Run anyway**.
 
 ---
 
 ## ✅ Verification & CI/CD Guardrails
 
-Run the full adversarial security, desktop shell, and UI test suite (`40` test cases):
+Run the full adversarial security, desktop shell, and UI test suite (`43` test cases):
 
 ```powershell
 python -B -m unittest discover -s tests -p "test_*.py" -v
 ```
 
-GitHub Actions ([vault-safety.yml](.github/workflows/vault-safety.yml) and [release-desktop.yml](.github/workflows/release-desktop.yml)) runs all `40` tests on `windows-latest`, guards against committed `*.vlslock` / `LOCKED_README.txt` / `*.lnk` / `*.dpapi` / build artifacts, builds & smoke-tests `SecureLocker.exe`, and publishes tagged `v*.*.*` desktop installers with `update-manifest.json`.
+GitHub Actions ([vault-safety.yml](.github/workflows/vault-safety.yml) and [release-desktop.yml](.github/workflows/release-desktop.yml)) runs all `43` tests on `windows-latest`, guards against committed `*.vlslock` / `LOCKED_README.txt` / `*.lnk` / `*.dpapi` / build artifacts, builds & smoke-tests `SecureLocker.exe`, and publishes tagged `v*.*.*` desktop installers with `update-manifest.json`.
 
 ---
 

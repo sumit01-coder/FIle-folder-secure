@@ -41,7 +41,7 @@ from .crypto_core import (
     verify_totp_code,
     zero_bytearray,
 )
-from .dpapi import VaultSecretState, VaultStateStore, utc_now_iso
+from .dpapi import VaultSecretState, VaultStateStore, compute_record_id, utc_now_iso
 from .exceptions import (
     AuthenticationError,
     DpapiError,
@@ -181,9 +181,11 @@ class VaultEngine:
             created_utc=utc_now_iso(),
             label=pending.label,
         )
+        rec_id = compute_record_id(pending.target_path, pending.vault_id)
         self.store.save_secret_state(state)
         self.store.upsert_index_entry(
             pending.vault_id,
+            record_id=rec_id,
             label=pending.label,
             target_path=pending.target_path,
             mode=pending.mode,
@@ -194,12 +196,13 @@ class VaultEngine:
         )
         return {
             "vault_id": pending.vault_id,
+            "record_id": rec_id,
             "label": pending.label,
             "recovery_key": pending.recovery_key,
         }
 
     def resolve_vault_id(self, target_or_container: Path, explicit_vault_id: str | None = None) -> str:
-        """Resolve vault_id explicitly, from container header, or from index.json."""
+        """Resolve cryptographic vault_id explicitly, from container header, or active identities."""
         if explicit_vault_id:
             return explicit_vault_id
         if target_or_container.is_file() and target_or_container.name.endswith(CONTAINER_EXT):
@@ -209,10 +212,19 @@ class VaultEngine:
         if found:
             return found
         index = self.store.load_index()
-        if len(index) == 1:
-            return next(iter(index.keys()))
+        unique_vids = {
+            str(entry.get("vault_id") or key)
+            for key, entry in index.items()
+            if self.store.has_secret_state(str(entry.get("vault_id") or key))
+        }
+        if len(unique_vids) == 1:
+            return next(iter(unique_vids))
+        if self.store.vaults_dir.is_dir():
+            dpapi_vids = [p.stem for p in self.store.vaults_dir.glob("*.dpapi")]
+            if len(dpapi_vids) == 1:
+                return dpapi_vids[0]
         raise ValidationError(
-            "No paired vault matched this target. Pair a vault first ('init') or specify --vault-id."
+            "No paired vault identity matched this target. Pair 2FA first or select a vault identity."
         )
 
     def lock(
@@ -269,6 +281,9 @@ class VaultEngine:
             pass_key_kdf = derive_pass_key(pass_buf, kdf_salt)
             dek = derive_dek(pass_key_kdf, pepper_buf, kdf_salt, vid)
 
+            rec_id = compute_record_id(str(target), vid)
+            target_label = target.name or str(target)
+
             header = seal_target_to_container(
                 target_path=target,
                 container_path=container_path,
@@ -277,6 +292,8 @@ class VaultEngine:
                 dek=dek,
                 recovery_wrap=state.recovery_wrap,
                 keep_plaintext=keep_plaintext,
+                record_id=rec_id,
+                vault_label=target_label,
             )
             file_catalog = header.pop("_file_catalog", [])
 
@@ -309,10 +326,11 @@ class VaultEngine:
                 snap = self.store.save_snapshot_backup(
                     vid,
                     container_path,
+                    record_id=rec_id,
                     file_catalog=file_catalog,
-                    label=state.label or target.name,
+                    label=target_label,
                     target_path=str(target),
-                    mode="file" if target.is_file() else "folder",
+                    mode=str(header.get("target_mode") or "folder"),
                     entry_count=int(header["entry_count"]),
                     retention_days=int(
                         settings.get("backup_retention_days", DEFAULT_BACKUP_RETENTION_DAYS)
@@ -336,9 +354,10 @@ class VaultEngine:
             container_size = container_path.stat().st_size if container_path.is_file() else 0
             self.store.upsert_index_entry(
                 vid,
-                label=state.label or target.name,
+                record_id=rec_id,
+                label=target_label,
                 target_path=str(target),
-                mode="file" if target.is_file() else "folder",
+                mode=str(header.get("target_mode") or "folder"),
                 container_path=str(container_path),
                 status="locked",
                 entry_count=int(header["entry_count"]),
@@ -350,11 +369,13 @@ class VaultEngine:
             )
             self.store.append_activity(
                 "Lock",
-                state.label or target.name,
+                target_label,
                 f"Sealed {header['entry_count']} entries to {container_path.name}",
             )
             return {
                 "vault_id": vid,
+                "record_id": rec_id,
+                "label": target_label,
                 "snapshot_id": snapshot_id,
                 "container_path": str(container_path),
                 "target_mode": header["target_mode"],
@@ -454,18 +475,29 @@ class VaultEngine:
         try:
             verify_container_with_dek(c_path, dek)
             self._record_success(state)
-            self.store.upsert_index_entry(
-                str(header["vault_id"]),
-                label=state.label or c_path.name,
-                last_verified_utc=utc_now_iso(),
+            match = self.store.find_entry_for_path(c_path)
+            rec_id = str(header.get("record_id") or (match[0] if match else header["vault_id"]))
+            v_label = str(
+                header.get("vault_label")
+                or (match[1].get("label") if match else "")
+                or c_path.name
             )
+            if match is not None or header.get("record_id"):
+                self.store.upsert_index_entry(
+                    str(header["vault_id"]),
+                    record_id=rec_id,
+                    label=v_label,
+                    last_verified_utc=utc_now_iso(ts),
+                )
             self.store.append_activity(
                 "Verify",
-                state.label or c_path.name,
+                v_label,
                 f"Verified {header['chunk_count']} chunks & SHA-256",
             )
             return {
                 "vault_id": header["vault_id"],
+                "record_id": rec_id,
+                "label": v_label,
                 "target_mode": header.get("target_mode", "folder"),
                 "entry_count": header["entry_count"],
                 "chunk_count": header["chunk_count"],
@@ -531,12 +563,30 @@ class VaultEngine:
 
             self.store.prune_expired_backups(now=ts)
             vid = str(header["vault_id"])
+            rec_id = str(
+                header.get("record_id") or compute_record_id(str(restored_target), vid)
+            )
+            match = self.store.find_entry_for_path(c_path) or self.store.find_entry_for_path(
+                restored_target
+            )
+            existing_label = str(match[1].get("label", "")) if match else ""
+            target_label = str(
+                header.get("vault_label")
+                or restored_target.name
+                or existing_label
+                or state.label
+            )
+
             settings = self.store.load_settings()
             keep_backup = keep_vault or bool(settings.get("keep_backup_after_unlock", True))
             if not keep_backup and not is_shadow_restore:
-                self.store.remove_shadow_backup(vid)
+                self.store.remove_shadow_backup(vid, record_id=rec_id)
 
-            active_snaps = [s for s in self.store.list_snapshots(vid, now=ts) if not s["expired"]]
+            active_snaps = [
+                s
+                for s in self.store.list_snapshots(vid, record_id=rec_id, now=ts)
+                if not s["expired"]
+            ]
             latest_bp = active_snaps[0]["backup_path"] if active_snaps else ""
             latest_sha = active_snaps[0]["sha256"] if active_snaps else ""
 
@@ -546,7 +596,8 @@ class VaultEngine:
                 )
                 self.store.upsert_index_entry(
                     vid,
-                    label=state.label or restored_target.name,
+                    record_id=rec_id,
+                    label=target_label,
                     target_path=str(restored_target),
                     mode=target_mode,
                     container_path="" if not keep_vault else str(c_path),
@@ -560,11 +611,13 @@ class VaultEngine:
                 )
                 self.store.append_activity(
                     "Unlock",
-                    state.label or restored_target.name,
+                    target_label,
                     f"Restored {header['entry_count']} entries to {restored_target.name}",
                 )
             return {
                 "vault_id": header["vault_id"],
+                "record_id": rec_id,
+                "label": target_label,
                 "restored_path": str(restored_target),
                 "target_mode": target_mode,
                 "entry_count": header["entry_count"],
@@ -668,20 +721,25 @@ class VaultEngine:
             created_utc=utc_now_iso(),
             label=pending.label,
         )
+        hdr, _, _ = read_container_header(pending.container_path)
+        rec_id = str(hdr.get("record_id") or "")
+        rec_label = str(hdr.get("vault_label") or pending.label)
         self.store.save_secret_state(state)
         self.store.upsert_index_entry(
             pending.vault_id,
-            label=pending.label,
+            record_id=rec_id or None,
+            label=rec_label,
             container_path=str(pending.container_path),
             status="locked",
             last_verified_utc=utc_now_iso(),
         )
         self.store.append_activity(
-            "Recover", pending.label, f"Restored DPAPI & 2FA ({pending.vault_id})"
+            "Recover", rec_label, f"Restored DPAPI & 2FA ({pending.vault_id})"
         )
         return {
             "vault_id": pending.vault_id,
-            "label": pending.label,
+            "record_id": rec_id or pending.vault_id,
+            "label": rec_label,
             "container_path": str(pending.container_path),
         }
 
@@ -690,8 +748,11 @@ class VaultEngine:
         c_path = Path(container_path).resolve()
         header, _, _ = read_container_header(c_path)
         vid = str(header["vault_id"])
+        rec_id = str(header.get("record_id") or "")
         return {
             "vault_id": vid,
+            "record_id": rec_id,
+            "vault_label": str(header.get("vault_label") or ""),
             "format": header["format"],
             "created_utc": header.get("created_utc", ""),
             "target_mode": header.get("target_mode", "folder"),
@@ -714,12 +775,12 @@ class VaultEngine:
         return hasher.hexdigest()
 
     def list_backups(
-        self, vault_id: str | None = None, *, now: float | None = None
+        self, vault_id: str | None = None, *, record_id: str | None = None, now: float | None = None
     ) -> list[dict[str, Any]]:
         """List active 15-day encrypted backup snapshots (newest first)."""
         return [
             s
-            for s in self.store.list_snapshots(vault_id=vault_id, now=now)
+            for s in self.store.list_snapshots(vault_id=vault_id, record_id=record_id, now=now)
             if not s["expired"]
         ]
 
@@ -727,36 +788,89 @@ class VaultEngine:
         """Remove backup snapshots whose 15-day retention period has expired."""
         return self.store.prune_expired_backups(now=now)
 
+    def mark_recovered(
+        self,
+        *,
+        snapshot_id: str | None = None,
+        record_id: str | None = None,
+        vault_id: str | None = None,
+        rel_paths: set[str] | list[str] | None = None,
+        restored_to: str = "",
+        now: float | None = None,
+    ) -> int:
+        """Explicitly mark deleted snapshot path(s) as recovered on disk."""
+        return self.store.mark_snapshot_entries_recovered(
+            snapshot_id=snapshot_id,
+            record_id=record_id,
+            vault_id=vault_id,
+            rel_paths=rel_paths,
+            restored_to=restored_to,
+            now=now,
+        )
+
     def list_deleted_files(
-        self, vault_id: str | None = None, *, now: float | None = None
+        self,
+        vault_id: str | None = None,
+        *,
+        record_id: str | None = None,
+        include_recovered: bool = False,
+        now: float | None = None,
     ) -> list[dict[str, Any]]:
-        """Inspect DPAPI-sealed snapshot catalogs vs disk/newer snapshots to report deleted files."""
+        """Inspect per-target snapshot catalogs vs disk/newer locks and classify Deleted vs Recovered."""
         ts = time.time() if now is None else float(now)
-        active = self.list_backups(vault_id=vault_id, now=ts)
+        active = self.list_backups(vault_id=vault_id, record_id=record_id, now=ts)
         index = self.store.load_index()
-        by_vault: dict[str, list[dict[str, Any]]] = {}
+        by_record: dict[str, list[dict[str, Any]]] = {}
         for snap in active:
             if not (snap.get("file_exists") or snap.get("mirror_exists")):
                 continue
-            by_vault.setdefault(str(snap["vault_id"]), []).append(snap)
+            vid_k = str(snap["vault_id"])
+            snap_rec_id = str(
+                snap.get("record_id") or compute_record_id(snap.get("target_path", ""), vid_k)
+            )
+            by_record.setdefault(snap_rec_id, []).append(snap)
 
         deleted_items: list[dict[str, Any]] = []
-        for vid, v_snaps in by_vault.items():
+        for rec_key, v_snaps in by_record.items():
             latest = v_snaps[0]
-            v_idx = index.get(vid, {})
-            label = str(v_idx.get("label") or latest.get("label") or vid)
+            vid = str(latest["vault_id"])
+            v_idx = index.get(rec_key, {})
+            if not v_idx:
+                legacy_idx = index.get(vid, {})
+                if str(legacy_idx.get("target_path") or "") == str(latest.get("target_path") or ""):
+                    v_idx = legacy_idx
             target_str = str(v_idx.get("target_path") or latest.get("target_path") or "")
+            t_path = Path(target_str) if target_str else None
             mode = str(v_idx.get("mode") or latest.get("mode") or "folder")
+            label = str(
+                v_idx.get("label")
+                or (t_path.name if t_path is not None else "")
+                or latest.get("label")
+                or rec_key
+            )
             container_str = str(v_idx.get("container_path") or "")
             v_status = str(v_idx.get("status") or "")
 
             latest_catalog = self.store.load_snapshot_catalog(latest["snapshot_id"])
             seen_rel: set[str] = set()
-            t_path = Path(target_str) if target_str else None
             c_exists = bool(container_str and Path(container_str).is_file())
 
-            def _add_deleted(entry: dict[str, Any], snap_rec: dict[str, Any], reason: str) -> None:
-                rel = str(entry.get("rel_path", ""))
+            def _classify_recovery(
+                rel: str, snap_rec: dict[str, Any], orig_str: str
+            ) -> tuple[str, str, str]:
+                orig_p = Path(orig_str) if orig_str else None
+                if orig_p is not None and orig_p.is_file():
+                    return "recovered", "", orig_str
+                rec_map = snap_rec.get("recovered_entries") or {}
+                rec_info = rec_map.get(rel)
+                if isinstance(rec_info, dict):
+                    restored_to = str(rec_info.get("restored_to", ""))
+                    if restored_to and Path(restored_to).is_file():
+                        return "recovered", str(rec_info.get("recovered_utc", "")), restored_to
+                return "still_deleted", "", ""
+
+            def _add_entry(entry: dict[str, Any], snap_rec: dict[str, Any], reason: str) -> None:
+                rel = str(entry.get("rel_path", "")).replace("\\", "/").strip("/")
                 if not rel or rel in seen_rel:
                     return
                 seen_rel.add(rel)
@@ -766,9 +880,19 @@ class VaultEngine:
                     orig = str(t_path / rel)
                 else:
                     orig = rel
+
+                rec_state, rec_utc, restored_to = _classify_recovery(rel, snap_rec, orig)
+                if rec_state == "recovered" and not include_recovered:
+                    return
+                final_reason = (
+                    f"Recovered ({Path(restored_to).name})"
+                    if rec_state == "recovered"
+                    else reason
+                )
                 deleted_items.append(
                     {
                         "vault_id": vid,
+                        "record_id": rec_key,
                         "label": label,
                         "mode": mode,
                         "snapshot_id": snap_rec["snapshot_id"],
@@ -781,7 +905,10 @@ class VaultEngine:
                         "snapshot_created_utc": str(snap_rec.get("created_utc", "")),
                         "expires_utc": str(snap_rec.get("expires_utc", "")),
                         "days_remaining": int(snap_rec.get("days_remaining", 0)),
-                        "reason": reason,
+                        "reason": final_reason,
+                        "recovery_state": rec_state,
+                        "recovered_utc": rec_utc,
+                        "restored_to": restored_to,
                     }
                 )
 
@@ -789,28 +916,33 @@ class VaultEngine:
             if v_status == "locked" and container_str and not c_exists:
                 for entry in latest_catalog:
                     if not entry.get("is_dir"):
-                        _add_deleted(entry, latest, "Entire vault deleted (recoverable)")
+                        _add_entry(entry, latest, "Entire vault deleted (recoverable)")
             # 2. Unlocked target (file or folder) missing completely or missing individual files
             elif v_status != "locked" and t_path is not None:
                 if mode == "file":
                     if not t_path.exists():
                         for entry in latest_catalog:
                             if not entry.get("is_dir"):
-                                _add_deleted(entry, latest, "Deleted original file")
+                                _add_entry(entry, latest, "Deleted original file")
                 else:
                     if not t_path.exists():
                         for entry in latest_catalog:
                             if not entry.get("is_dir"):
-                                _add_deleted(entry, latest, "Deleted entire folder")
+                                _add_entry(entry, latest, "Deleted entire folder")
                     elif t_path.is_dir():
                         for entry in latest_catalog:
                             if entry.get("is_dir"):
                                 continue
                             rel = str(entry.get("rel_path", ""))
-                            if rel and not (t_path / rel).exists():
-                                _add_deleted(entry, latest, "Deleted from unlocked folder")
+                            if rel and (include_recovered or not (t_path / rel).exists()):
+                                reason = (
+                                    "Deleted from unlocked folder"
+                                    if not (t_path / rel).exists()
+                                    else "Present on disk"
+                                )
+                                _add_entry(entry, latest, reason)
 
-            # 3. Files present in older 15-day snapshots that were deleted before a later lock
+            # 3. Files present in older snapshots of the SAME target/record that vanished before a newer lock
             latest_rel = {
                 str(e.get("rel_path", "")) for e in latest_catalog if not e.get("is_dir")
             }
@@ -822,9 +954,7 @@ class VaultEngine:
                     rel = str(entry.get("rel_path", ""))
                     if not rel or rel in latest_rel or rel in seen_rel:
                         continue
-                    if v_status != "locked" and t_path is not None and (t_path / rel).exists():
-                        continue
-                    _add_deleted(entry, older, "Removed before newer lock")
+                    _add_entry(entry, older, "Removed before newer lock")
 
         return deleted_items
 
@@ -835,6 +965,7 @@ class VaultEngine:
         passphrase: str,
         otp_code: str,
         snapshot_id: str | None = None,
+        record_id: str | None = None,
         only_paths: set[str] | list[str] | None = None,
         dest_dir: str | os.PathLike[str] | None = None,
         keep_backup: bool | None = None,
@@ -843,11 +974,24 @@ class VaultEngine:
         """Restore deleted files or full vault from a 15-day backup snapshot (or secondary mirror)."""
         ts = time.time() if now is None else float(now)
         self.store.prune_expired_backups(now=ts)
-        snaps = self.list_backups(vault_id=vault_id, now=ts)
+        index_all = self.store.load_index()
+        resolved_rec_arg = record_id
+        resolved_vid_arg = vault_id
+        if vault_id in index_all and "vault_id" in index_all[vault_id]:
+            resolved_vid_arg = str(index_all[vault_id]["vault_id"])
+            if vault_id != resolved_vid_arg:
+                resolved_rec_arg = resolved_rec_arg or vault_id
+
+        snaps = self.list_backups(
+            vault_id=resolved_vid_arg if snapshot_id is None else None,
+            record_id=resolved_rec_arg if snapshot_id is None else None,
+            now=ts,
+        )
 
         selected_snap: dict[str, Any] | None = None
         if snapshot_id is not None:
-            for s in snaps:
+            all_snaps = self.list_backups(now=ts)
+            for s in all_snaps:
                 if s["snapshot_id"] == snapshot_id:
                     selected_snap = s
                     break
@@ -858,6 +1002,11 @@ class VaultEngine:
 
         backup_path: Path | None = None
         if selected_snap is not None:
+            resolved_vid_arg = str(selected_snap.get("vault_id") or resolved_vid_arg)
+            resolved_rec_arg = str(
+                selected_snap.get("record_id")
+                or compute_record_id(selected_snap.get("target_path", ""), resolved_vid_arg)
+            )
             primary_p = Path(selected_snap.get("backup_path", ""))
             mirror_p = Path(selected_snap.get("mirror_path", "")) if selected_snap.get("mirror_path") else None
             if primary_p.is_file():
@@ -874,14 +1023,15 @@ class VaultEngine:
                     f"Backup snapshot integrity check failed (SHA-256 mismatch): {backup_path.name}"
                 )
         else:
-            legacy_bp = self.store.backups_dir / f"{vault_id}{CONTAINER_EXT}"
+            legacy_bp = self.store.backups_dir / f"{resolved_vid_arg}{CONTAINER_EXT}"
             if not legacy_bp.is_file():
                 raise ValidationError(
                     f"No encrypted shadow backup found for vault '{vault_id}'."
                 )
             backup_path = legacy_bp
 
-        index_entry = self.store.load_index().get(vault_id, {})
+        rec_key = resolved_rec_arg or resolved_vid_arg
+        index_entry = index_all.get(rec_key) or index_all.get(resolved_vid_arg, {})
         header, _, _ = read_container_header(backup_path)
         target_mode = header.get("target_mode", "folder")
 
@@ -894,7 +1044,7 @@ class VaultEngine:
             orig_target = Path(index_entry["target_path"])
             resolved_dest = orig_target.parent if target_mode == "file" else orig_target
         else:
-            resolved_dest = backup_path.parent / f"restored_{vault_id}"
+            resolved_dest = backup_path.parent / f"restored_{resolved_vid_arg}"
 
         only_set = set(only_paths) if only_paths is not None else None
         settings = self.store.load_settings()
@@ -913,12 +1063,54 @@ class VaultEngine:
             only_paths=only_set,
             now=ts,
         )
+        # Mark recovered paths in the snapshot ledger so recovered items exit active Deleted queue automatically
+        if selected_snap is not None and should_keep:
+            if only_set is not None:
+                for rp in only_set:
+                    dest_file = (
+                        str(resolved_dest / Path(rp).name)
+                        if target_mode == "file"
+                        else str(resolved_dest / rp)
+                    )
+                    self.store.mark_snapshot_entries_recovered(
+                        snapshot_id=selected_snap["snapshot_id"],
+                        rel_paths={rp},
+                        restored_to=dest_file,
+                        now=ts,
+                    )
+            else:
+                snap_cat = self.store.load_snapshot_catalog(selected_snap["snapshot_id"])
+                for e in snap_cat:
+                    if e.get("is_dir"):
+                        continue
+                    rp = str(e.get("rel_path", ""))
+                    if not rp:
+                        continue
+                    dest_file = (
+                        str(resolved_dest / Path(rp).name)
+                        if target_mode == "file"
+                        else str(resolved_dest / rp)
+                    )
+                    self.store.mark_snapshot_entries_recovered(
+                        snapshot_id=selected_snap["snapshot_id"],
+                        rel_paths={rp},
+                        restored_to=dest_file,
+                        now=ts,
+                    )
+
         if not should_keep:
-            self.store.remove_shadow_backup(vault_id)
+            self.store.remove_shadow_backup(resolved_vid_arg, record_id=rec_key)
+        entry_label = str(
+            index_entry.get("label")
+            or (selected_snap.get("label") if selected_snap else "")
+            or header.get("vault_label")
+            or rec_key
+        )
         if not (index_entry.get("status") == "locked" and only_set is not None):
             self.store.upsert_index_entry(
-                vault_id,
-                label=index_entry.get("label", vault_id),
+                resolved_vid_arg,
+                record_id=rec_key,
+                label=entry_label,
                 container_path=index_entry.get("container_path", "") if only_set else "",
                 status=index_entry.get("status", "unlocked") if only_set else "unlocked",
                 backup_path=str(backup_path) if should_keep else "",
@@ -931,10 +1123,11 @@ class VaultEngine:
         )
         self.store.append_activity(
             "Restore Backup",
-            index_entry.get("label", vault_id),
+            entry_label,
             detail,
         )
         res["restored_from_backup"] = True
+        res["record_id"] = rec_key
         res["snapshot_id"] = selected_snap["snapshot_id"] if selected_snap else ""
         res["selective_count"] = len(only_set) if only_set is not None else None
         return res
@@ -990,21 +1183,29 @@ class VaultEngine:
             zero_bytearray(pass_key_check)
 
     def list_vaults(self, *, now: float | None = None) -> list[dict[str, Any]]:
-        """List all known paired vaults with backup snapshot and deleted-file counts."""
+        """List all known named file/folder vault records with backup & deleted-file intelligence."""
         ts = time.time() if now is None else float(now)
         index = self.store.load_index()
-        deleted_all = self.list_deleted_files(now=ts)
+        deleted_all = self.list_deleted_files(include_recovered=False, now=ts)
         del_counts: dict[str, int] = {}
         for d in deleted_all:
-            vid_k = str(d["vault_id"])
-            del_counts[vid_k] = del_counts.get(vid_k, 0) + 1
+            rec_k = str(d.get("record_id") or d["vault_id"])
+            del_counts[rec_k] = del_counts.get(rec_k, 0) + 1
 
         results: list[dict[str, Any]] = []
-        for vid, entry in sorted(index.items()):
+        for entry_key, entry in sorted(index.items()):
             item = dict(entry)
+            rec_id = str(entry.get("record_id") or entry_key)
+            vid = str(entry.get("vault_id") or entry_key)
+            item["record_id"] = rec_id
+            item["vault_id"] = vid
             item["dpapi_state_present"] = self.store.has_secret_state(vid)
             c_path = item.get("container_path", "")
-            snaps = [s for s in self.list_backups(vault_id=vid, now=ts) if (s.get("file_exists") or s.get("mirror_exists"))]
+            snaps = [
+                s
+                for s in self.store.list_snapshots(vid, record_id=rec_id, now=ts)
+                if (s.get("file_exists") or s.get("mirror_exists"))
+            ]
             legacy_bp = self.store.backups_dir / f"{vid}{CONTAINER_EXT}"
             b_path = (
                 str(snaps[0]["backup_path"])
@@ -1014,7 +1215,7 @@ class VaultEngine:
             item["container_exists"] = bool(c_path and Path(c_path).is_file())
             item["backup_exists"] = bool(snaps) or bool(b_path and Path(b_path).is_file())
             item["backup_count"] = len(snaps)
-            item["deleted_file_count"] = del_counts.get(vid, 0)
+            item["deleted_file_count"] = del_counts.get(rec_id, 0)
             if snaps:
                 item["backup_days_remaining"] = int(snaps[0].get("days_remaining", 0))
             if item["backup_exists"] and not item.get("backup_path"):

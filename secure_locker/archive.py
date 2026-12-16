@@ -442,6 +442,8 @@ def seal_target_to_container(
     dek: bytes | bytearray,
     recovery_wrap: dict[str, Any],
     keep_plaintext: bool = False,
+    record_id: str = "",
+    vault_label: str = "",
 ) -> dict[str, Any]:
     """Stream-compress, encrypt, self-verify, and optionally purge plaintext for file or folder."""
     target = target_path.resolve()
@@ -512,6 +514,10 @@ def seal_target_to_container(
             "manifest_sha256": manifest_sha256,
             "recovery_wrap": recovery_wrap,
         }
+        if record_id:
+            header["record_id"] = record_id
+        if vault_label:
+            header["vault_label"] = vault_label
         header_bytes = json.dumps(header, separators=(",", ":"), sort_keys=True).encode("utf-8")
         if len(header_bytes) > MAX_HEADER_BYTES:
             raise ValidationError("Container header exceeds 1 MiB limit.")

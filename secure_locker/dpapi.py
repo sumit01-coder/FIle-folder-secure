@@ -194,6 +194,21 @@ def _atomic_stream_copy(src: Path, dst: Path) -> tuple[str, int]:
     return hasher.hexdigest(), total
 
 
+def compute_record_id(
+    target_path: str | os.PathLike[str] | None, fallback_vault_id: str
+) -> str:
+    """Return a deterministic index/snapshot key per file or folder target."""
+    raw = str(target_path or "").strip()
+    if not raw:
+        return fallback_vault_id
+    try:
+        norm = str(Path(raw).resolve()).lower()
+    except OSError:
+        norm = raw.lower()
+    digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:12]
+    return f"rec_{digest}"
+
+
 @dataclass
 class VaultSecretState:
     """Secret per-vault state stored strictly inside DPAPI-sealed files."""
@@ -301,6 +316,7 @@ class VaultStateStore:
         self,
         vault_id: str,
         *,
+        record_id: str | None = None,
         label: str,
         target_path: str | None = None,
         mode: str | None = None,
@@ -314,13 +330,15 @@ class VaultStateStore:
         backup_path: str | None = None,
         backup_sha256: str | None = None,
     ) -> None:
-        """Create or update a non-secret vault entry in index.json."""
+        """Create or update a per-target non-secret vault entry in index.json."""
         index = self.load_index()
-        existing = index.get(vault_id, {})
+        entry_key = self._validate_vault_id(record_id or vault_id)
+        existing = index.get(entry_key, {})
         now = utc_now_iso()
         entry = {
+            "record_id": entry_key,
             "vault_id": vault_id,
-            "label": label or existing.get("label", vault_id),
+            "label": label or existing.get("label", entry_key),
             "target_path": target_path if target_path is not None else existing.get("target_path", ""),
             "mode": mode if mode is not None else existing.get("mode", ""),
             "container_path": (
@@ -351,15 +369,33 @@ class VaultStateStore:
             "created_utc": existing.get("created_utc", now),
             "updated_utc": now,
         }
-        index[vault_id] = entry
+        index[entry_key] = entry
+        # Remove empty unattached 'paired' placeholder when a concrete target record now exists
+        if (
+            entry_key != vault_id
+            and vault_id in index
+            and not index[vault_id].get("target_path")
+            and not index[vault_id].get("container_path")
+            and index[vault_id].get("status") == "paired"
+        ):
+            index.pop(vault_id, None)
         self.save_index(index)
 
-    def set_favorite(self, vault_id: str, favorite: bool) -> None:
-        """Toggle favorite status for a vault in index.json."""
+    def set_favorite(self, record_or_vault_id: str, favorite: bool) -> None:
+        """Toggle favorite status for a vault record in index.json."""
         index = self.load_index()
-        if vault_id in index:
-            index[vault_id]["favorite"] = bool(favorite)
-            index[vault_id]["updated_utc"] = utc_now_iso()
+        changed = False
+        if record_or_vault_id in index:
+            index[record_or_vault_id]["favorite"] = bool(favorite)
+            index[record_or_vault_id]["updated_utc"] = utc_now_iso()
+            changed = True
+        else:
+            for rec in index.values():
+                if rec.get("vault_id") == record_or_vault_id:
+                    rec["favorite"] = bool(favorite)
+                    rec["updated_utc"] = utc_now_iso()
+                    changed = True
+        if changed:
             self.save_index(index)
 
     def load_activity(self) -> list[dict[str, str]]:
@@ -472,6 +508,7 @@ class VaultStateStore:
         vault_id: str,
         container_path: Path,
         *,
+        record_id: str = "",
         file_catalog: list[dict[str, Any]] | None = None,
         label: str = "",
         target_path: str = "",
@@ -484,6 +521,7 @@ class VaultStateStore:
     ) -> dict[str, Any]:
         """Save a timestamped encrypted backup snapshot + DPAPI-sealed file catalog with TTL."""
         safe_id = self._validate_vault_id(vault_id)
+        rec_id = record_id or compute_record_id(target_path, safe_id)
         ts = time.time() if now is None else float(now)
         ttl_days = max(MIN_BACKUP_RETENTION_DAYS, min(MAX_BACKUP_RETENTION_DAYS, int(retention_days)))
         expires_epoch = ts + ttl_days * 86400.0
@@ -551,6 +589,7 @@ class VaultStateStore:
         record = {
             "snapshot_id": snap_id,
             "vault_id": safe_id,
+            "record_id": rec_id,
             "label": label or safe_id,
             "target_path": target_path,
             "mode": mode,
@@ -566,10 +605,60 @@ class VaultStateStore:
             "catalog_path": str(catalog_path),
             "mirror_path": mirror_path_str,
             "protected": guard_applied,
+            "recovered_entries": {},
         }
         existing_snaps[snap_id] = record
         self.save_backup_manifest(manifest)
         return dict(record)
+
+    def mark_snapshot_entries_recovered(
+        self,
+        *,
+        snapshot_id: str | None = None,
+        record_id: str | None = None,
+        vault_id: str | None = None,
+        rel_paths: set[str] | list[str] | None = None,
+        restored_to: str = "",
+        now: float | None = None,
+    ) -> int:
+        """Record recovered paths inside snapshot manifest so recovered items exit active Deleted queue."""
+        manifest = self.load_backup_manifest()
+        snaps = manifest.get("snapshots", {})
+        ts = time.time() if now is None else float(now)
+        rec_ts = utc_now_iso(ts)
+        updated = 0
+        norm_targets = {str(p).replace("\\", "/").strip("/") for p in rel_paths} if rel_paths is not None else None
+
+        for sid, rec in snaps.items():
+            if snapshot_id is not None and sid != snapshot_id:
+                continue
+            if record_id is not None:
+                snap_rec_id = str(rec.get("record_id") or compute_record_id(rec.get("target_path", ""), str(rec.get("vault_id", ""))))
+                if snap_rec_id != record_id:
+                    continue
+            if vault_id is not None and str(rec.get("vault_id", "")) != vault_id:
+                continue
+
+            recovered = rec.setdefault("recovered_entries", {})
+            if norm_targets is not None:
+                paths_to_mark = list(norm_targets)
+            else:
+                cat = self.load_snapshot_catalog(sid)
+                paths_to_mark = [
+                    str(e.get("rel_path", "")).replace("\\", "/").strip("/")
+                    for e in cat
+                    if not e.get("is_dir") and e.get("rel_path")
+                ]
+            for rel in paths_to_mark:
+                if rel:
+                    recovered[rel] = {
+                        "recovered_utc": rec_ts,
+                        "restored_to": restored_to,
+                    }
+                    updated += 1
+        if updated:
+            self.save_backup_manifest(manifest)
+        return updated
 
     def load_snapshot_catalog(self, snapshot_id: str) -> list[dict[str, Any]]:
         """Decrypt the DPAPI-protected file catalog for snapshot_id in memory."""
@@ -593,7 +682,7 @@ class VaultStateStore:
         return data if isinstance(data, list) else []
 
     def list_snapshots(
-        self, vault_id: str | None = None, *, now: float | None = None
+        self, vault_id: str | None = None, *, record_id: str | None = None, now: float | None = None
     ) -> list[dict[str, Any]]:
         """Return backup snapshots newest-first with live days_remaining & presence flags."""
         ts = time.time() if now is None else float(now)
@@ -602,7 +691,14 @@ class VaultStateStore:
         for snap_id, rec in manifest.get("snapshots", {}).items():
             if vault_id is not None and rec.get("vault_id") != vault_id:
                 continue
+            snap_rec_id = str(
+                rec.get("record_id")
+                or compute_record_id(rec.get("target_path", ""), str(rec.get("vault_id", "")))
+            )
+            if record_id is not None and snap_rec_id != record_id:
+                continue
             item = dict(rec)
+            item.setdefault("record_id", snap_rec_id)
             exp = float(item.get("expires_epoch", 0.0))
             secs_left = max(0.0, exp - ts)
             item["days_remaining"] = int((secs_left + 86399) // 86400) if secs_left > 0 else 0
@@ -691,22 +787,32 @@ class VaultStateStore:
         sha_hex, _ = _atomic_stream_copy(container_path, dst)
         return dst, sha_hex
 
-    def remove_shadow_backup(self, vault_id: str) -> None:
-        """Delete all stored backup snapshots & legacy backup for vault_id when retention is off."""
+    def remove_shadow_backup(self, vault_id: str, *, record_id: str | None = None) -> None:
+        """Delete stored backup snapshots for vault_id (or a specific record_id) when retention is off."""
         try:
             safe_id = self._validate_vault_id(vault_id)
         except DpapiError:
             return
-        legacy = self.backups_dir / f"{safe_id}{CONTAINER_EXT}"
-        if legacy.is_file():
-            unprotect_locked_path(legacy)
-            try:
-                legacy.unlink()
-            except OSError:
-                pass
+        if record_id is None:
+            legacy = self.backups_dir / f"{safe_id}{CONTAINER_EXT}"
+            if legacy.is_file():
+                unprotect_locked_path(legacy)
+                try:
+                    legacy.unlink()
+                except OSError:
+                    pass
         manifest = self.load_backup_manifest()
         snaps = manifest.get("snapshots", {})
-        matching = [sid for sid, rec in snaps.items() if rec.get("vault_id") == safe_id]
+        matching = []
+        for sid, rec in snaps.items():
+            if rec.get("vault_id") != safe_id:
+                continue
+            snap_rec_id = str(
+                rec.get("record_id") or compute_record_id(rec.get("target_path", ""), safe_id)
+            )
+            if record_id is not None and snap_rec_id != record_id:
+                continue
+            matching.append(sid)
         for sid in matching:
             rec = snaps.pop(sid)
             self._delete_snapshot_record(rec)
@@ -746,17 +852,25 @@ class VaultStateStore:
         raw = json.dumps(settings, indent=2, sort_keys=True).encode("utf-8")
         atomic_write_bytes(self.settings_path, raw)
 
-    def find_vault_for_path(self, path: Path) -> str | None:
-        """Find a matching vault_id in index.json for a target or container path."""
+    def find_entry_for_path(self, path: Path) -> tuple[str, dict[str, Any]] | None:
+        """Find matching (record_id, entry_dict) in index.json for a target or container path."""
         try:
             resolved = str(path.resolve()).lower()
         except OSError:
             resolved = str(path).lower()
 
         index = self.load_index()
-        for vault_id, entry in index.items():
+        for entry_key, entry in index.items():
             for key in ("target_path", "container_path"):
                 candidate = entry.get(key, "")
                 if candidate and candidate.lower() == resolved:
-                    return vault_id
+                    return entry_key, entry
         return None
+
+    def find_vault_for_path(self, path: Path) -> str | None:
+        """Find matching cryptographic vault_id in index.json for a target or container path."""
+        match = self.find_entry_for_path(path)
+        if match is None:
+            return None
+        entry_key, entry = match
+        return str(entry.get("vault_id") or entry_key)

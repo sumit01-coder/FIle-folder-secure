@@ -110,7 +110,11 @@ def build_qss(p: ThemePalette) -> str:
     from .icons import resolve_asset_path
 
     chk_path = resolve_asset_path("checkbox_check.svg")
+    up_path = resolve_asset_path("chevron_up.svg")
+    down_path = resolve_asset_path("chevron_down.svg")
     chk_rule = f'image: url("{chk_path.as_posix()}");' if chk_path is not None else ""
+    up_rule = f'image: url("{up_path.as_posix()}");' if up_path is not None else ""
+    down_rule = f'image: url("{down_path.as_posix()}");' if down_path is not None else ""
     return f"""
 QWidget {{
     font-family: "{FONT_UI}";
@@ -339,7 +343,8 @@ QComboBox {{
     background-color: {p.bg_input};
     border: 1px solid {p.border_strong};
     border-radius: 9px;
-    padding: 6px 10px;
+    padding: 6px 26px 6px 10px;
+    min-height: 20px;
     font-size: 12px;
     color: {p.text_primary};
 }}
@@ -349,6 +354,11 @@ QComboBox:focus {{
 QComboBox::drop-down {{
     border: none;
     width: 24px;
+}}
+QComboBox::down-arrow {{
+    width: 11px;
+    height: 11px;
+    {down_rule}
 }}
 QComboBox QAbstractItemView {{
     background-color: {p.bg_card};
@@ -386,13 +396,43 @@ QSpinBox {{
     background-color: {p.bg_input};
     border: 1px solid {p.border_strong};
     border-radius: 9px;
-    padding: 5px 10px;
+    padding: 5px 26px 5px 10px;
     min-height: 22px;
     font-size: 12px;
     color: {p.text_primary};
 }}
 QSpinBox:focus {{
     border: 1.5px solid {p.border_focus};
+}}
+QSpinBox::up-button {{
+    subcontrol-origin: border;
+    subcontrol-position: top right;
+    width: 22px;
+    border-left: 1px solid {p.border_subtle};
+    border-top-right-radius: 8px;
+    background: transparent;
+}}
+QSpinBox::down-button {{
+    subcontrol-origin: border;
+    subcontrol-position: bottom right;
+    width: 22px;
+    border-left: 1px solid {p.border_subtle};
+    border-top: 1px solid {p.border_subtle};
+    border-bottom-right-radius: 8px;
+    background: transparent;
+}}
+QSpinBox::up-button:hover, QSpinBox::down-button:hover {{
+    background-color: {p.accent_soft_bg};
+}}
+QSpinBox::up-arrow {{
+    width: 10px;
+    height: 10px;
+    {up_rule}
+}}
+QSpinBox::down-arrow {{
+    width: 10px;
+    height: 10px;
+    {down_rule}
 }}
 QTableWidget {{
     background-color: {p.bg_card};
