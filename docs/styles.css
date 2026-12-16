@@ -1164,6 +1164,98 @@ a {
   color: var(--ink-secondary);
 }
 
+/* Open Source & Contributors */
+.oss-section {
+  background: #FFFFFF;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.oss-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.95fr);
+  gap: 22px;
+}
+
+.oss-card {
+  background: var(--surface-canvas);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 24px;
+}
+
+.oss-card h3 {
+  margin: 0 0 14px;
+  font-size: 1.08rem;
+  font-weight: 700;
+}
+
+.oss-steps {
+  margin: 0 0 20px;
+  padding-left: 20px;
+  display: grid;
+  gap: 13px;
+}
+
+.oss-steps li strong {
+  display: block;
+  font-size: 0.95rem;
+  margin-bottom: 2px;
+}
+
+.oss-steps li span {
+  display: block;
+  font-size: 0.89rem;
+  color: var(--ink-secondary);
+}
+
+.oss-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.oss-ideas {
+  display: grid;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.oss-idea-item {
+  background: var(--surface-card);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 13px 14px;
+}
+
+.oss-idea-item strong {
+  display: block;
+  font-size: 0.92rem;
+  color: var(--cobalt);
+  margin-bottom: 3px;
+}
+
+.oss-idea-item span {
+  display: block;
+  font-size: 0.86rem;
+  color: var(--ink-secondary);
+}
+
+.oss-cmd {
+  margin: 0;
+  background: var(--obsidian);
+  color: #E2E8F0;
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  font-size: 0.82rem;
+  overflow-x: auto;
+}
+
+.oss-cmd code {
+  background: none;
+  color: #E2E8F0;
+  padding: 0;
+}
+
 /* Footer */
 .site-footer {
   border-top: 1px solid var(--border-subtle);
@@ -1199,6 +1291,7 @@ a {
   .why-provide-grid,
   .ws-role-body,
   .threat-response-grid,
+  .oss-grid,
   .guide-grid,
   .release-grid {
     grid-template-columns: 1fr;

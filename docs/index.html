@@ -42,6 +42,7 @@
         <a href="#security">Security</a>
         <a href="#usage">Guide</a>
         <a href="#releases">Releases</a>
+        <a href="#open-source">Contribute</a>
         <a class="nav-repo" href="https://github.com/sumit01-coder/FIle-folder-secure" target="_blank" rel="noopener noreferrer">GitHub</a>
       </nav>
     </div>
@@ -508,6 +509,62 @@ SecureLockerSetup-v1.0.8.exe /SP- /SILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPP
         </div>
       </div>
     </section>
+
+    <section class="section oss-section" id="open-source">
+      <div class="container">
+        <div class="section-head">
+          <h2>Open source — built for community contributions</h2>
+          <p>
+            SecureLocker is released under the MIT License so developers, designers, and security reviewers can inspect every line, propose features, and submit pull requests on GitHub.
+          </p>
+        </div>
+
+        <div class="oss-grid">
+          <div class="oss-card">
+            <h3>How to contribute a feature</h3>
+            <ol class="oss-steps">
+              <li>
+                <strong>Fork &amp; clone the repository</strong>
+                <span>Create your own fork on GitHub, pick an open issue or propose a new feature idea, and set up Python 3.11+ with <code>requirements.txt</code>.</span>
+              </li>
+              <li>
+                <strong>Build in modular Python &amp; PySide6</strong>
+                <span>Cleanly separated modules cover crypto (<code>crypto_core.py</code>), DPAPI storage (<code>dpapi.py</code>), container streaming (<code>archive.py</code>), updater (<code>updater.py</code>), and desktop UI (<code>gui.py</code>).</span>
+              </li>
+              <li>
+                <strong>Verify with automated security &amp; GUI tests</strong>
+                <span>Run the full suite locally and confirm GitHub Actions (<code>Vault Safety, Desktop Build &amp; Security Tests</code>) passes on your Pull Request.</span>
+              </li>
+            </ol>
+
+            <div class="oss-actions">
+              <a class="btn btn-primary" href="https://github.com/sumit01-coder/FIle-folder-secure/fork" target="_blank" rel="noopener noreferrer">Fork &amp; Contribute on GitHub</a>
+              <a class="btn btn-secondary" href="https://github.com/sumit01-coder/FIle-folder-secure/issues" target="_blank" rel="noopener noreferrer">Request Feature / Report Bug</a>
+              <a class="btn btn-ghost" href="https://github.com/sumit01-coder/FIle-folder-secure/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener noreferrer">Read Contributing Guide</a>
+            </div>
+          </div>
+
+          <div class="oss-card">
+            <h3>Where contributors can help</h3>
+            <div class="oss-ideas">
+              <div class="oss-idea-item">
+                <strong>UI/UX &amp; Desktop Workflows</strong>
+                <span>Accessibility refinements, keyboard navigation, localization, and drag-and-drop polish in PySide6.</span>
+              </div>
+              <div class="oss-idea-item">
+                <strong>Backup &amp; Cloud-Optional Adapters</strong>
+                <span>Pluggable read-only/encrypted remote 2FA escrow or additional hardware security key providers.</span>
+              </div>
+              <div class="oss-idea-item">
+                <strong>Security Audits &amp; Fuzz Testing</strong>
+                <span>Adversarial tests for container parsing, Tar-Slip boundaries, DPAPI error states, and installer safety.</span>
+              </div>
+            </div>
+            <pre class="oss-cmd"><code>python -B -m unittest discover -s tests -p "test_*.py" -v</code></pre>
+          </div>
+        </div>
+      </div>
+    </section>
   </main>
 
   <footer class="site-footer">
@@ -517,6 +574,7 @@ SecureLockerSetup-v1.0.8.exe /SP- /SILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPP
       </div>
       <div class="footer-links">
         <a href="https://github.com/sumit01-coder/FIle-folder-secure" target="_blank" rel="noopener noreferrer">Source Code</a>
+        <a href="https://github.com/sumit01-coder/FIle-folder-secure/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener noreferrer">Contribute</a>
         <a href="https://github.com/sumit01-coder/FIle-folder-secure/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer">Changelog</a>
         <a href="https://github.com/sumit01-coder/FIle-folder-secure/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">MIT License</a>
       </div>
