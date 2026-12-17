@@ -46,8 +46,8 @@ Users can verify integrity and digital signature status on Windows before runnin
 
 ```powershell
 # Verify Authenticode digital signature (shows 'Valid' on SignPath-signed releases)
-Get-AuthenticodeSignature "$env:USERPROFILE\Downloads\SecureLockerSetup-v1.0.8.exe"
+Get-AuthenticodeSignature "$env:USERPROFILE\Downloads\SecureLockerSetup-v1.0.9.exe"
 
 # Verify exact SHA-256 digest against SHA256SUMS.txt
-Get-FileHash "$env:USERPROFILE\Downloads\SecureLockerSetup-v1.0.8.exe" -Algorithm SHA256
+Get-FileHash "$env:USERPROFILE\Downloads\SecureLockerSetup-v1.0.9.exe" -Algorithm SHA256
 ```

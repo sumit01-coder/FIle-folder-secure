@@ -1,5 +1,10 @@
 # SecureLocker Changelog
 
+## v1.0.9
+- **New:** Expanded Troubleshooter & Health Diagnostics from 8 to 12 bug-finding checks (App Lock PIN state, updater cache `.tmp` cleanup, live container NTFS Delete-Guard audit, DPAPI lockout/catalog verification, exact missing container paths & 1-click **View Backups**).
+- **Security:** Wired SignPath Foundation OSS Authenticode code signing (`--noupx`, Inno Setup `SignedUninstaller`, `verify_windows_authenticode`, and `authenticode_signed` manifest enforcement).
+- **Fixed:** Live `index.json` auto-sync inside the GUI timer and idempotent stale-row removal so already-removed entries refresh cleanly without errors.
+
 ## v1.0.8
 - **New:** Added **Remove from Vault List** to the row `⋮` dropdown menu and `Vault` menu bar (safely removes unlocked/unpaired entries from the Vaults list & dropdown without touching disk files, with Locked-vault protection & App PIN check).
 - **Fixed:** Widened the **All Vaults** Status column (`128 px`) so `Unlocked` and `Backup Ready` badges never clip, and fixed ampersand display in `View Deleted Files & Backups`.
