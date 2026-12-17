@@ -36,11 +36,8 @@ jobs:
       - name: Run pip-audit dependency vulnerability scan
         run: python -m pip_audit -r requirements.txt
 
-      - name: Secret & high-entropy leak scan (gitleaks)
-        uses: gitleaks/gitleaks-action@v2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITLEAKS_CONFIG: .gitleaks.toml
+      - name: Secret & high-entropy leak scan
+        run: python -B scripts/check_secrets.py
 
       - name: Run full security, retention, diagnostics & GUI tests
         run: python -B -m unittest discover -s tests -p "test_*.py" -v

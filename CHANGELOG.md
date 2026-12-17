@@ -1,5 +1,10 @@
 # SecureLocker Changelog
 
+## v1.0.11
+- **New:** Local secret-scrubbed **Crash & Exception Watchdog** (`crash_guard.py`) capturing `sys.excepthook`, worker thread errors, Qt critical logs, and fatal native traces under `%LOCALAPPDATA%\SecureLocker\crash_reports\` with zero cloud upload.
+- **New:** Automatic background startup **13-point health & crash monitor** (updating the sidebar status badge cleanly) + **Copy Issue Summary** and **Report Issue on GitHub...** inside Troubleshooter + CLI `doctor [--json] [--fix]`.
+- **Fixed:** Resolved `ruff` static bugs across [icons.py](https://github.com/sumit01-coder/FIle-folder-secure/blob/main/secure_locker/icons.py) (duplicate `"clock"` SVG entry), [desktop_shell.py](https://github.com/sumit01-coder/FIle-folder-secure/blob/main/secure_locker/desktop_shell.py) (`B023` multi-connection IPC closure binding), [vault.py](https://github.com/sumit01-coder/FIle-folder-secure/blob/main/secure_locker/vault.py), [dpapi.py](https://github.com/sumit01-coder/FIle-folder-secure/blob/main/secure_locker/dpapi.py), and [qr_pure.py](https://github.com/sumit01-coder/FIle-folder-secure/blob/main/secure_locker/qr_pure.py), and added CI `ruff`, `pip-audit`, and secret-leak checks.
+
 ## v1.0.10
 - **Fixed:** Fixed ISO/IEC 18004 QR code format-bit ordering (MSB-first) and preserved the fixed Dark Module in `qr_pure.py` so **Pair Google Authenticator** and **Recovery** QR codes scan cleanly across every QR Version 1–10.
 - **Improved:** Implemented full 4-rule ISO/IEC 18004 mask penalty scoring (preventing finder-like false patterns), pure `#000000` on `#FFFFFF` integer pixel scaling, and a 4-module ISO quiet zone inside larger `216x216` preview frames.
