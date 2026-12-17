@@ -1,5 +1,10 @@
 # SecureLocker Changelog
 
+## v1.0.13
+- **New:** Verified **Rotate / Re-Issue Recovery Key (`SLK-REC-...`)** inside **Recovery** and CLI `rotate-recovery-key`, gated behind **Windows DPAPI + Master Passphrase + non-replayed 6-digit 2FA OTP + App Lock PIN**.
+- **Security:** Streams `.vlslock` chunks in RAM (`rewrap_container_recovery_wrap`) with fresh nonces and updated header-hash AAD across active containers, 15-day shadow backups, and secondary mirrors so any lost previous recovery key stops working permanently with zero plaintext ever written to disk.
+- **Verified:** Added adversarial revocation and impersonation-blocking tests (`55 / 55` tests passing) preserving NTFS Delete-Guard ACLs and backup SHA-256 checksums.
+
 ## v1.0.12
 - **Fixed:** Eliminated false-positive `Windows fatal exception: code 0x8001010d` (`RPC_E_CANTCALLOUT_ININPUTSYNCCALL`) Troubleshooter alerts by disabling CPython Windows VEH `faulthandler` inside Qt GUI startup and automatically filtering/clearing benign handled Win32 COM SEH entries while retaining real native fault reporting.
 - **Verified:** Added regression coverage confirming benign COM SEH notices are dismissed automatically while genuine access violations (`0xc0000005`) continue to trigger alerts.
