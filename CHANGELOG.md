@@ -1,5 +1,9 @@
 # SecureLocker Changelog
 
+## v1.0.12
+- **Fixed:** Eliminated false-positive `Windows fatal exception: code 0x8001010d` (`RPC_E_CANTCALLOUT_ININPUTSYNCCALL`) Troubleshooter alerts by disabling CPython Windows VEH `faulthandler` inside Qt GUI startup and automatically filtering/clearing benign handled Win32 COM SEH entries while retaining real native fault reporting.
+- **Verified:** Added regression coverage confirming benign COM SEH notices are dismissed automatically while genuine access violations (`0xc0000005`) continue to trigger alerts.
+
 ## v1.0.11
 - **New:** Local secret-scrubbed **Crash & Exception Watchdog** (`crash_guard.py`) capturing `sys.excepthook`, worker thread errors, Qt critical logs, and fatal native traces under `%LOCALAPPDATA%\SecureLocker\crash_reports\` with zero cloud upload.
 - **New:** Automatic background startup **13-point health & crash monitor** (updating the sidebar status badge cleanly) + **Copy Issue Summary** and **Report Issue on GitHub...** inside Troubleshooter + CLI `doctor [--json] [--fix]`.
