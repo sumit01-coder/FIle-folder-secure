@@ -56,13 +56,17 @@ class DiagnosticsTests(unittest.TestCase):
         # Before syncing AppData runtime, runtime_shortcuts check warns with sync_runtime fix
         rep = run_diagnostics(self.engine)
         checks_by_key = {c["key"]: c for c in rep["checks"]}
-        self.assertEqual(len(rep["checks"]), 8)
+        self.assertEqual(len(rep["checks"]), 12)
         self.assertEqual(checks_by_key["crypto_runtime"]["status"], "pass")
         self.assertEqual(checks_by_key["state_storage"]["status"], "pass")
         self.assertEqual(checks_by_key["backup_integrity"]["status"], "pass")
+        self.assertEqual(checks_by_key["app_lock_health"]["status"], "pass")
+        self.assertEqual(checks_by_key["updater_feed"]["status"], "pass")
+        self.assertEqual(checks_by_key["lockout_and_catalog"]["status"], "pass")
         if os.name == "nt":
             self.assertEqual(checks_by_key["dpapi"]["status"], "pass")
             self.assertEqual(checks_by_key["ntfs_delete_guard"]["status"], "pass")
+            self.assertEqual(checks_by_key["delete_guard_audit"]["status"], "pass")
         self.assertEqual(checks_by_key["runtime_shortcuts"]["fix_action"], "sync_runtime")
 
         # Auto-fix runtime sync clears warning
@@ -80,7 +84,26 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertNotIn(pending.totp_secret_b32, raw_txt)
         self.assertNotIn("secret_notes.txt", raw_txt)
         parsed = json.loads(raw_txt)
-        self.assertEqual(len(parsed["checks"]), 8)
+        self.assertEqual(len(parsed["checks"]), 12)
+
+        # Missing locked container reports exact path + open_backups_tab action
+        c_file = Path(lock_res["container_path"])
+        c_file.unlink()
+        rep_miss = run_diagnostics(self.engine)
+        cm = {c["key"]: c for c in rep_miss["checks"]}
+        self.assertEqual(cm["index_consistency"]["status"], "warn")
+        self.assertEqual(cm["index_consistency"]["fix_action"], "open_backups_tab")
+        self.assertIn("vault.vlslock", cm["index_consistency"]["detail"])
+
+        # Stale updater .tmp file triggers clean_update_tmp warning & auto-fix
+        upd_tmp = self.state_dir / "updates" / ".Setup.123.tmp"
+        upd_tmp.parent.mkdir(parents=True, exist_ok=True)
+        upd_tmp.write_bytes(b"partial")
+        rep_tmp = run_diagnostics(self.engine)
+        ct = {c["key"]: c for c in rep_tmp["checks"]}
+        self.assertEqual(ct["updater_feed"]["fix_action"], "clean_update_tmp")
+        apply_diagnostic_fix(self.engine, "clean_update_tmp")
+        self.assertFalse(upd_tmp.exists())
 
         # Corrupting backup file triggers backup_integrity fail detection
         bp = Path(lock_res["backup_path"])

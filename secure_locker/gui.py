@@ -4624,11 +4624,11 @@ class SecureLockerWindow(QMainWindow):
         lay = QVBoxLayout(dlg)
         lay.setSpacing(10)
 
-        hdr = QLabel("Non-destructive 8-point system, DPAPI, 2FA clock, ACL & backup audit (zero secrets logged):")
+        hdr = QLabel("Non-destructive 12-point system, DPAPI, 2FA clock, ACL, App Lock, updater & backup audit (zero secrets logged):")
         hdr.setWordWrap(True)
         lay.addWidget(hdr)
 
-        summary_lbl = QLabel("Running 8-point system diagnostics...")
+        summary_lbl = QLabel("Running 12-point system diagnostics...")
         summary_lbl.setStyleSheet("font-weight: 700; font-size: 12.5px;")
         lay.addWidget(summary_lbl)
 
@@ -4692,13 +4692,16 @@ class SecureLockerWindow(QMainWindow):
                 top.addWidget(pill)
                 top.addWidget(title_l, 1)
 
+                fix_labels = {
+                    "open_state_dir": "Open Folder",
+                    "prune_backups": "Prune Now",
+                    "sync_runtime": "Sync Now",
+                    "clean_update_tmp": "Clean .tmp",
+                    "open_backups_tab": "View Backups",
+                }
                 fix_act = chk.get("fix_action", "")
                 if fix_act:
-                    fix_txt = (
-                        "Open Folder"
-                        if fix_act == "open_state_dir"
-                        else ("Prune Now" if fix_act == "prune_backups" else "Sync Now")
-                    )
+                    fix_txt = fix_labels.get(fix_act, "Fix Now")
                     b_fix = QPushButton(fix_txt)
                     b_fix.setObjectName("SmallPillBtn")
                     b_fix.clicked.connect(
@@ -4721,7 +4724,7 @@ class SecureLockerWindow(QMainWindow):
                 return
             b_rerun.setEnabled(False)
             b_exp.setEnabled(False)
-            summary_lbl.setText("Running 8-point system, DPAPI, ACL & SHA-256 diagnostics...")
+            summary_lbl.setText("Running 12-point system, DPAPI, ACL, App Lock & SHA-256 diagnostics...")
 
             def _fail(msg: str) -> None:
                 if not dlg_closed:
@@ -4733,6 +4736,10 @@ class SecureLockerWindow(QMainWindow):
         def _run_fix(action_name: str) -> None:
             if action_name == "open_state_dir":
                 self._open_state_folder()
+                return
+            if action_name == "open_backups_tab":
+                dlg.accept()
+                self._navigate("backups")
                 return
             msg = apply_diagnostic_fix(self.engine, action_name)
             self._refresh_vaults()

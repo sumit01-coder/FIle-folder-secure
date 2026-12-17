@@ -11,15 +11,18 @@ from pathlib import Path
 import platform
 import subprocess
 import sys
+import time
 from typing import Any
 
 from PySide6 import __version__ as PYSIDE_VERSION
 import cryptography
 
-from .constants import APP_NAME, APP_VERSION
+from .app_lock import AppLockManager
+from .constants import APP_NAME, APP_VERSION, CATALOG_EXT, DEFAULT_UPDATE_MANIFEST_URL
 from .crypto_core import totp_seconds_remaining
 from .dpapi import atomic_write_bytes, dpapi_protect, dpapi_unprotect, utc_now_iso
 from .shortcuts import sync_runtime_to_appdata
+from .updater import _validate_update_url
 from .vault import VaultEngine
 
 
@@ -45,7 +48,7 @@ def _sha256_file(path: Path) -> str:
 
 
 def run_diagnostics(engine: VaultEngine) -> dict[str, Any]:
-    """Run 8 secret-free health checks across crypto, DPAPI, ACLs, backups, and shortcuts."""
+    """Run 12 secret-free health checks across crypto, DPAPI, ACLs, App Lock, updater, and backups."""
     checks: list[DiagnosticCheck] = []
 
     # 1. Windows DPAPI Round-Trip
@@ -261,24 +264,31 @@ def run_diagnostics(engine: VaultEngine) -> dict[str, Any]:
     # 7. Vault Index vs DPAPI Consistency
     vaults = engine.list_vaults()
     need_rec = [v.get("label") or v["vault_id"] for v in vaults if not v.get("dpapi_state_present")]
-    missing_locked = [
-        v.get("label") or v["vault_id"]
-        for v in vaults
-        if v.get("status") == "locked" and not v.get("container_exists")
+    missing_locked_items = [
+        v for v in vaults if v.get("status") == "locked" and not v.get("container_exists")
     ]
-    if need_rec or missing_locked:
+    if need_rec or missing_locked_items:
         parts = []
         if need_rec:
             parts.append(f"Missing DPAPI state: {', '.join(need_rec[:3])}")
-        if missing_locked:
-            parts.append(f"Missing locked container (backup ready): {', '.join(missing_locked[:3])}")
+        for ml in missing_locked_items[:3]:
+            lbl = ml.get("label") or ml["vault_id"]
+            c_expected = str(ml.get("container_path") or "(unset path)")
+            if ml.get("backup_exists"):
+                days_left = ml.get("backup_days_remaining", "?")
+                parts.append(
+                    f"'{lbl}': container missing at '{c_expected}' (encrypted backup ready, {days_left}d left — restore via Backups or remove stale row via ⋮ menu)"
+                )
+            else:
+                parts.append(f"'{lbl}': container missing at '{c_expected}' (no backup found)")
         checks.append(
             DiagnosticCheck(
                 "index_consistency",
                 "Vault Index & Recovery State",
                 "warn",
-                f"{len(need_rec)} need recovery, {len(missing_locked)} container(s) missing",
+                f"{len(need_rec)} need recovery, {len(missing_locked_items)} container(s) missing",
                 " | ".join(parts),
+                fix_action="open_backups_tab" if missing_locked_items else "",
             )
         )
     else:
@@ -317,6 +327,191 @@ def run_diagnostics(engine: VaultEngine) -> dict[str, Any]:
             )
         )
 
+    # 9. Application Lock PIN & Brute-Force State
+    try:
+        app_lock = AppLockManager(engine.store.root)
+        al_st = app_lock.get_status()
+        if not al_st.get("enabled"):
+            checks.append(
+                DiagnosticCheck(
+                    "app_lock_health",
+                    "Application Lock PIN",
+                    "pass",
+                    "Disabled (optional)",
+                    "4/6-digit Application PIN is not enabled; enable in Settings to lock launch & uninstall.",
+                )
+            )
+        elif al_st.get("lockout_remaining_sec", 0) > 0:
+            checks.append(
+                DiagnosticCheck(
+                    "app_lock_health",
+                    "Application Lock PIN",
+                    "warn",
+                    f"Active PIN lockout ({al_st['lockout_remaining_sec']}s remaining)",
+                    f"Too many wrong {al_st['pin_length']}-digit PIN attempts ({al_st['failed_attempts']} failures).",
+                )
+            )
+        else:
+            checks.append(
+                DiagnosticCheck(
+                    "app_lock_health",
+                    "Application Lock PIN",
+                    "pass",
+                    f"Enabled ({al_st['pin_length']}-digit PIN, healthy)",
+                    f"DPAPI PIN state valid (launch={al_st['require_on_launch']}, delete/uninstall={al_st['require_on_delete']}).",
+                )
+            )
+    except Exception as exc:
+        checks.append(
+            DiagnosticCheck(
+                "app_lock_health",
+                "Application Lock PIN",
+                "fail",
+                "Corrupted or unreadable App Lock DPAPI state",
+                str(exc),
+            )
+        )
+
+    # 10. Updater Feed Policy & Cache Hygiene
+    try:
+        cfg = engine.store.load_settings()
+        feed_url = str(cfg.get("update_manifest_url") or DEFAULT_UPDATE_MANIFEST_URL)
+        _validate_update_url(feed_url)
+        upd_dir = engine.store.root / "updates"
+        stale_tmp = list(upd_dir.glob(".*.tmp")) if upd_dir.is_dir() else []
+        if stale_tmp:
+            checks.append(
+                DiagnosticCheck(
+                    "updater_feed",
+                    "Application Updater & Cache",
+                    "warn",
+                    f"{len(stale_tmp)} stale partial update .tmp file(s) found",
+                    f"Clean incomplete update temp files under {upd_dir}.",
+                    fix_action="clean_update_tmp",
+                )
+            )
+        else:
+            checks.append(
+                DiagnosticCheck(
+                    "updater_feed",
+                    "Application Updater & Cache",
+                    "pass",
+                    "Update feed HTTPS policy valid & cache clean",
+                    f"Manifest URL verified ({feed_url}); zero leftover .tmp installers.",
+                )
+            )
+    except Exception as exc:
+        checks.append(
+            DiagnosticCheck(
+                "updater_feed",
+                "Application Updater & Cache",
+                "fail",
+                "Invalid update feed URL in settings.json",
+                str(exc),
+            )
+        )
+
+    # 11. Active Locked Container NTFS Delete-Guard ACLs
+    if os.name == "nt":
+        guard_issues: list[str] = []
+        active_locked = [
+            v for v in vaults if v.get("status") == "locked" and v.get("container_exists")
+        ]
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        for v in active_locked[:10]:
+            if not v.get("delete_guard"):
+                continue
+            cp = str(v.get("container_path") or "")
+            res = subprocess.run(
+                ["icacls", cp], capture_output=True, text=True, check=False, creationflags=flags
+            )
+            out_txt = (res.stdout or "") + (res.stderr or "")
+            if res.returncode != 0 or "(DENY)" not in out_txt.upper():
+                guard_issues.append(f"{v.get('label') or v['vault_id']} ({Path(cp).name})")
+        if guard_issues:
+            checks.append(
+                DiagnosticCheck(
+                    "delete_guard_audit",
+                    "Active Container Delete-Guard ACLs",
+                    "warn",
+                    f"{len(guard_issues)} locked container(s) missing NTFS Deny ACL",
+                    f"Re-lock or repair ACLs for: {', '.join(guard_issues[:4])}",
+                )
+            )
+        else:
+            checks.append(
+                DiagnosticCheck(
+                    "delete_guard_audit",
+                    "Active Container Delete-Guard ACLs",
+                    "pass",
+                    f"{len(active_locked)} active locked container(s) verified",
+                    "NTFS Deny-Delete ACLs match vault index state.",
+                )
+            )
+    else:
+        checks.append(
+            DiagnosticCheck(
+                "delete_guard_audit",
+                "Active Container Delete-Guard ACLs",
+                "warn",
+                "Skipped on non-Windows OS",
+                "NTFS Deny-Delete ACL verification applies on Windows hosts.",
+            )
+        )
+
+    # 12. Vault Lockout, DPAPI Integrity & Snapshot Catalogs
+    now_epoch = time.time()
+    locked_out_vids: list[str] = []
+    dpapi_errors: list[str] = []
+    dpapi_files = (
+        sorted(engine.store.vaults_dir.glob("*.dpapi")) if engine.store.vaults_dir.is_dir() else []
+    )
+    for df in dpapi_files:
+        try:
+            st_v = engine.store.load_secret_state(df.stem)
+            if st_v.lockout_until_utc > now_epoch:
+                rem_s = int(st_v.lockout_until_utc - now_epoch) + 1
+                locked_out_vids.append(f"{st_v.label or df.stem} ({rem_s}s left)")
+        except Exception as exc:
+            dpapi_errors.append(f"{df.name}: {exc}")
+
+    missing_cats = [
+        s["snapshot_id"]
+        for s in active_snaps
+        if s.get("catalog_path") and not Path(str(s["catalog_path"])).is_file()
+    ]
+    if dpapi_errors or missing_cats:
+        det_parts = dpapi_errors + ([f"Missing catalogs: {', '.join(missing_cats[:4])}"] if missing_cats else [])
+        checks.append(
+            DiagnosticCheck(
+                "lockout_and_catalog",
+                "Vault Lockouts, Keys & Catalogs",
+                "fail",
+                f"{len(dpapi_errors)} DPAPI key error(s), {len(missing_cats)} missing catalog(s)",
+                " | ".join(det_parts),
+            )
+        )
+    elif locked_out_vids:
+        checks.append(
+            DiagnosticCheck(
+                "lockout_and_catalog",
+                "Vault Lockouts, Keys & Catalogs",
+                "warn",
+                f"{len(locked_out_vids)} vault(s) currently in brute-force lockout",
+                f"Active cooldowns: {', '.join(locked_out_vids[:4])}",
+            )
+        )
+    else:
+        checks.append(
+            DiagnosticCheck(
+                "lockout_and_catalog",
+                "Vault Lockouts, Keys & Catalogs",
+                "pass",
+                f"{len(dpapi_files)} DPAPI key file(s) & {len(active_snaps)} catalog(s) healthy",
+                "No active lockouts; all DPAPI key blobs and snapshot catalogs readable.",
+            )
+        )
+
     summary_counts = {
         "pass": sum(1 for c in checks if c.status == "pass"),
         "warn": sum(1 for c in checks if c.status == "warn"),
@@ -340,6 +535,17 @@ def apply_diagnostic_fix(engine: VaultEngine, fix_action: str) -> str:
     if fix_action == "prune_backups":
         removed = engine.prune_backups()
         return f"Pruned {len(removed)} expired backup snapshot(s)."
+    if fix_action == "clean_update_tmp":
+        upd_dir = engine.store.root / "updates"
+        cnt = 0
+        if upd_dir.is_dir():
+            for tf in upd_dir.glob(".*.tmp"):
+                try:
+                    tf.unlink()
+                    cnt += 1
+                except OSError:
+                    pass
+        return f"Removed {cnt} stale partial update .tmp file(s)."
     return "No automatic action defined for this check."
 
 
