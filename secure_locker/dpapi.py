@@ -786,6 +786,19 @@ class VaultStateStore:
             self._sync_vault_dir_protection(vid)
         return expired_ids
 
+    def update_snapshot_container_metadata(
+        self, snapshot_id: str, *, sha256_hex: str, size_bytes: int
+    ) -> bool:
+        """Update stored SHA-256 and size for a backup snapshot after header rotation."""
+        manifest = self.load_backup_manifest()
+        rec = manifest.get("snapshots", {}).get(snapshot_id)
+        if not isinstance(rec, dict):
+            return False
+        rec["sha256"] = sha256_hex
+        rec["size_bytes"] = int(size_bytes)
+        self.save_backup_manifest(manifest)
+        return True
+
     def purge_snapshot(self, snapshot_id: str) -> bool:
         """Delete one snapshot and its DPAPI catalog (caller must enforce 2FA first)."""
         manifest = self.load_backup_manifest()

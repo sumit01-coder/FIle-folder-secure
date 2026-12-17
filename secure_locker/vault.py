@@ -15,6 +15,7 @@ from cryptography.exceptions import InvalidTag
 
 from .archive import (
     read_container_header,
+    rewrap_container_recovery_wrap,
     seal_target_to_container,
     unseal_container_to_dest,
     verify_container_with_dek,
@@ -742,6 +743,187 @@ class VaultEngine:
             "label": rec_label,
             "container_path": str(pending.container_path),
         }
+
+    def rotate_recovery_key(
+        self,
+        *,
+        vault_id: str | None = None,
+        target_or_container: str | os.PathLike[str] | None = None,
+        passphrase: str,
+        otp_code: str,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Verify DPAPI + Passphrase + 2FA OTP, issue a new SLK-REC-... key, and revoke the old one."""
+        pass_buf = validate_passphrase(passphrase)
+        ts = time.time() if now is None else float(now)
+        ref_path = Path(target_or_container).resolve() if target_or_container else Path(".")
+        vid = self.resolve_vault_id(ref_path, vault_id)
+        state = self.store.load_secret_state(vid)
+        check_lockout(state.lockout_until_utc, now=ts)
+
+        pepper_buf: bytearray | None = None
+        pass_key_check: bytearray | None = None
+        try:
+            ok, matched_step = verify_totp_code(
+                state.totp_secret_b32,
+                otp_code,
+                last_matched_step=state.last_matched_step,
+                now=ts,
+            )
+            if not ok:
+                self._record_failure(state, now=ts)
+                raise AuthenticationError(
+                    "Invalid or already-used 6-digit authenticator code."
+                )
+
+            state.last_matched_step = matched_step
+            self.store.save_secret_state(state)
+
+            pepper_buf = bytearray(base64.b64decode(state.vault_pepper_b64.encode("ascii")))
+            pass_salt = base64.b64decode(state.passphrase_salt_b64.encode("ascii"))
+            pass_key_check = derive_pass_key(pass_buf, pass_salt)
+            if not verify_passphrase_hmac(pepper_buf, pass_key_check, state.passphrase_hmac_b64):
+                self._record_failure(state, now=ts)
+                raise AuthenticationError("Incorrect master passphrase for this vault.")
+
+            new_recovery_key, new_recovery_wrap = generate_recovery_key_and_wrap(pepper_buf, vid)
+
+            updated_containers: list[str] = []
+            updated_backups: list[str] = []
+            skipped_paths: list[str] = []
+            seen_files: set[Path] = set()
+
+            # 1. Re-wrap primary containers belonging to this vault_id
+            index = self.store.load_index()
+            for entry_key, entry in index.items():
+                if str(entry.get("vault_id") or entry_key) != vid:
+                    continue
+                cp_str = str(entry.get("container_path") or "")
+                if not cp_str:
+                    continue
+                cp = Path(cp_str)
+                if cp.is_file():
+                    resolved_cp = cp.resolve()
+                    if resolved_cp not in seen_files:
+                        seen_files.add(resolved_cp)
+                        rewrap_container_recovery_wrap(
+                            resolved_cp,
+                            passphrase_bytes=pass_buf,
+                            vault_pepper=pepper_buf,
+                            expected_vault_id=vid,
+                            new_recovery_wrap=new_recovery_wrap,
+                        )
+                        updated_containers.append(str(resolved_cp))
+                elif entry.get("status") == "locked":
+                    skipped_paths.append(cp_str)
+
+            if target_or_container is not None:
+                cand = Path(target_or_container)
+                if cand.is_file() and cand.name.endswith(CONTAINER_EXT):
+                    resolved_cand = cand.resolve()
+                    if resolved_cand not in seen_files:
+                        seen_files.add(resolved_cand)
+                        rewrap_container_recovery_wrap(
+                            resolved_cand,
+                            passphrase_bytes=pass_buf,
+                            vault_pepper=pepper_buf,
+                            expected_vault_id=vid,
+                            new_recovery_wrap=new_recovery_wrap,
+                        )
+                        updated_containers.append(str(resolved_cand))
+
+            # 2. Re-wrap active 15-day backup snapshots, mirror copies & update snapshot SHA-256
+            backup_hashes: dict[str, str] = {}
+            for snap in self.store.list_snapshots(vid, now=ts):
+                if snap.get("expired"):
+                    continue
+                sid = str(snap["snapshot_id"])
+                bp_str = str(snap.get("backup_path") or "")
+                if bp_str:
+                    bp = Path(bp_str)
+                    if bp.is_file():
+                        resolved_bp = bp.resolve()
+                        res_bp = rewrap_container_recovery_wrap(
+                            resolved_bp,
+                            passphrase_bytes=pass_buf,
+                            vault_pepper=pepper_buf,
+                            expected_vault_id=vid,
+                            new_recovery_wrap=new_recovery_wrap,
+                        )
+                        self.store.update_snapshot_container_metadata(
+                            sid,
+                            sha256_hex=res_bp["sha256"],
+                            size_bytes=res_bp["size_bytes"],
+                        )
+                        backup_hashes[str(resolved_bp)] = res_bp["sha256"]
+                        updated_backups.append(str(resolved_bp))
+                    else:
+                        skipped_paths.append(bp_str)
+                mp_str = str(snap.get("mirror_path") or "")
+                if mp_str:
+                    mp = Path(mp_str)
+                    if mp.is_file():
+                        resolved_mp = mp.resolve()
+                        rewrap_container_recovery_wrap(
+                            resolved_mp,
+                            passphrase_bytes=pass_buf,
+                            vault_pepper=pepper_buf,
+                            expected_vault_id=vid,
+                            new_recovery_wrap=new_recovery_wrap,
+                        )
+                        updated_backups.append(str(resolved_mp))
+                    else:
+                        skipped_paths.append(mp_str)
+
+            # Sync latest backup_sha256 references inside index.json
+            if backup_hashes:
+                idx_dirty = False
+                for entry_key, entry in index.items():
+                    if str(entry.get("vault_id") or entry_key) != vid:
+                        continue
+                    bp_ref = str(entry.get("backup_path") or "")
+                    if bp_ref:
+                        new_sha = backup_hashes.get(str(Path(bp_ref).resolve()))
+                        if new_sha and entry.get("backup_sha256") != new_sha:
+                            entry["backup_sha256"] = new_sha
+                            idx_dirty = True
+                if idx_dirty:
+                    self.store.save_index(index)
+
+            legacy_bp = self.store.backups_dir / f"{vid}{CONTAINER_EXT}"
+            if legacy_bp.is_file() and legacy_bp.resolve() not in seen_files:
+                rewrap_container_recovery_wrap(
+                    legacy_bp.resolve(),
+                    passphrase_bytes=pass_buf,
+                    vault_pepper=pepper_buf,
+                    expected_vault_id=vid,
+                    new_recovery_wrap=new_recovery_wrap,
+                )
+                updated_backups.append(str(legacy_bp.resolve()))
+
+            state.recovery_wrap = new_recovery_wrap
+            state.failed_attempts = 0
+            state.lockout_until_utc = 0.0
+            self.store.save_secret_state(state)
+
+            clean_label = state.label or vid
+            self.store.append_activity(
+                "Rotate Recovery Key",
+                clean_label,
+                f"Issued new recovery key; updated {len(updated_containers)} container(s) & {len(updated_backups)} backup(s)",
+            )
+            return {
+                "vault_id": vid,
+                "label": clean_label,
+                "recovery_key": new_recovery_key,
+                "updated_containers": updated_containers,
+                "updated_backups": updated_backups,
+                "skipped_paths": skipped_paths,
+            }
+        finally:
+            zero_bytearray(pass_buf)
+            zero_bytearray(pepper_buf)
+            zero_bytearray(pass_key_check)
 
     def inspect_container(self, container_path: str | os.PathLike[str]) -> dict[str, Any]:
         """Return non-secret container metadata (zero filenames exposed)."""

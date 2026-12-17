@@ -179,6 +179,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Apply safe automated fixes (sync_runtime, clean_update_tmp, clear_crash_reports, prune_backups).",
     )
 
+    p_rot = sub.add_parser(
+        "rotate-recovery-key",
+        help="Verify Windows DPAPI + Passphrase + 2FA (+ App PIN) and issue a new SLK-REC-... key.",
+    )
+    p_rot.add_argument("--vault-id", default=None, help="Explicit vault_id to rotate.")
+    p_rot.add_argument("--target", default=None, help="Optional file, folder, or .vlslock container path.")
+    p_rot.add_argument("--otp", default=None, help="6-digit TOTP code.")
+    p_rot.add_argument("--pin", default=None, help="Application Lock PIN if enabled.")
+    p_rot.add_argument("--passphrase-stdin", action="store_true", help="Read passphrase from stdin.")
+
     return parser
 
 
@@ -365,6 +375,24 @@ def main(argv: list[str] | None = None) -> int:
                 for msg in applied_fixes:
                     print(f"  [FIX ] {msg}")
             return 1 if rep["counts"]["fail"] > 0 else 0
+
+        if args.command == "rotate-recovery-key":
+            mgr = AppLockManager(args.state_dir)
+            if mgr.is_enabled():
+                chk_pin = args.pin or getpass.getpass("Application PIN: ")
+                mgr.verify_pin(chk_pin)
+            pw = _read_passphrase(confirm=False, from_stdin=args.passphrase_stdin)
+            otp = _read_otp(args.otp)
+            res = engine.rotate_recovery_key(
+                vault_id=args.vault_id,
+                target_or_container=args.target,
+                passphrase=pw,
+                otp_code=otp,
+            )
+            print("\n[OK] New Emergency Recovery Key issued (OLD key permanently revoked):")
+            print(f"  {res['recovery_key']}\n")
+            print(json.dumps(res, indent=2))
+            return 0
 
     except VaultError as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)

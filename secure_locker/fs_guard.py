@@ -88,3 +88,12 @@ def unprotect_locked_path(
         if aux.exists():
             _run_icacls([str(aux), "/remove:d", _EVERYONE_SID])
             _set_readonly(aux, False)
+
+
+def has_delete_guard(path: Path) -> bool:
+    """Return True if path currently carries an NTFS Deny ACE."""
+    if os.name != "nt" or not path.exists():
+        return False
+    res = _run_icacls([str(path)])
+    out_txt = (res.stdout or "") + (res.stderr or "")
+    return res.returncode == 0 and "(DENY)" in out_txt.upper()

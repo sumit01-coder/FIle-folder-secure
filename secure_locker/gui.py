@@ -1507,19 +1507,41 @@ class SecureLockerWindow(QMainWindow):
         return page
 
     def _build_recover_page(self) -> QWidget:
+        outer = QWidget()
+        outer_lay = QVBoxLayout(outer)
+        outer_lay.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setStyleSheet("QScrollArea { background: transparent; }")
+
         page = QWidget()
+        page.setStyleSheet("background: transparent;")
         lay = QVBoxLayout(page)
         lay.setContentsMargins(20, 18, 20, 18)
-        lay.setSpacing(12)
+        lay.setSpacing(14)
 
-        title = QLabel("Disaster Recovery")
+        title = QLabel("Disaster Recovery & Key Rotation")
         title.setObjectName("SectionHeading")
         sub = QLabel(
-            "Restore Windows DPAPI auth state and re-pair 2FA using your SLK-REC-... Recovery Key."
+            "Recover DPAPI state with your SLK-REC-... key, or issue a new recovery key if you lost the written copy."
         )
         sub.setObjectName("MutedLabel")
+        sub.setWordWrap(True)
         lay.addWidget(title)
         lay.addWidget(sub)
+
+        # Card 1: Emergency Recovery (Phone / PC Wiped)
+        rec_card = QFrame()
+        rec_card.setObjectName("SurfaceCard")
+        self._add_card_shadow(rec_card)
+        rlay = QVBoxLayout(rec_card)
+        rlay.setContentsMargins(16, 14, 16, 14)
+        rlay.setSpacing(10)
+
+        rec_h = QLabel("1. Emergency Recovery (Broken Phone or Wiped PC)")
+        rec_h.setStyleSheet("font-weight: 700; font-size: 13px;")
+        rlay.addWidget(rec_h)
 
         r1 = QHBoxLayout()
         l1 = QLabel("Container")
@@ -1538,7 +1560,7 @@ class SecureLockerWindow(QMainWindow):
         r1.addWidget(self.rec_container_edit, 1)
         r1.addWidget(btn_rec_browse)
         r1.addWidget(btn_rec_backup)
-        lay.addLayout(r1)
+        rlay.addLayout(r1)
 
         r2 = QHBoxLayout()
         l2 = QLabel("Recovery key")
@@ -1549,7 +1571,7 @@ class SecureLockerWindow(QMainWindow):
         self.rec_key_edit.textChanged.connect(self._update_recovery_validation)
         r2.addWidget(l2)
         r2.addWidget(self.rec_key_edit, 1)
-        lay.addLayout(r2)
+        rlay.addLayout(r2)
 
         r3 = QHBoxLayout()
         l3 = QLabel("Passphrase")
@@ -1558,17 +1580,17 @@ class SecureLockerWindow(QMainWindow):
         self.rec_pass_box.edit.textChanged.connect(self._update_recovery_validation)
         r3.addWidget(l3)
         r3.addWidget(self.rec_pass_box, 1)
-        lay.addLayout(r3)
+        rlay.addLayout(r3)
 
         self.rec_val_lbl = QLabel("Select a .vlslock container, recovery key, and passphrase.")
         self.rec_val_lbl.setObjectName("NeutralBadge")
-        lay.addWidget(self.rec_val_lbl)
+        rlay.addWidget(self.rec_val_lbl)
 
         self.btn_rec_begin = QPushButton("1. Unwrap Key && Generate New 2FA QR")
         self.btn_rec_begin.setObjectName("PrimaryBtn")
         self.btn_rec_begin.setEnabled(False)
         self.btn_rec_begin.clicked.connect(self._on_recover_begin)
-        lay.addWidget(self.btn_rec_begin, 0, Qt.AlignmentFlag.AlignLeft)
+        rlay.addWidget(self.btn_rec_begin, 0, Qt.AlignmentFlag.AlignLeft)
 
         qr_row = QHBoxLayout()
         qr_row.setSpacing(16)
@@ -1612,9 +1634,90 @@ class SecureLockerWindow(QMainWindow):
         qr_right.addLayout(o_row)
 
         qr_row.addLayout(qr_right, 1)
-        lay.addLayout(qr_row)
+        rlay.addLayout(qr_row)
+        lay.addWidget(rec_card)
+
+        # Card 2: Verified Rotate / Re-Issue Recovery Key
+        rot_card = QFrame()
+        rot_card.setObjectName("SurfaceCard")
+        self._add_card_shadow(rot_card)
+        klay = QVBoxLayout(rot_card)
+        klay.setContentsMargins(16, 14, 16, 14)
+        klay.setSpacing(10)
+
+        rot_h = QLabel("2. Lost Recovery Key? Rotate New Key (Requires This PC + Passphrase + 2FA)")
+        rot_h.setStyleSheet("font-weight: 700; font-size: 13px;")
+        rot_sub = QLabel(
+            "Verify your Windows DPAPI identity, Master Passphrase, and live 6-digit 2FA code to issue a fresh SLK-REC-... key and permanently revoke the old key across active containers and backups."
+        )
+        rot_sub.setObjectName("MutedLabel")
+        rot_sub.setWordWrap(True)
+        klay.addWidget(rot_h)
+        klay.addWidget(rot_sub)
+
+        kv = QHBoxLayout()
+        lkv = QLabel("Paired vault")
+        lkv.setFixedWidth(120)
+        self.rot_vault_combo = QComboBox()
+        self.rot_vault_combo.currentIndexChanged.connect(lambda _i: self._update_rotate_validation())
+        kv.addWidget(lkv)
+        kv.addWidget(self.rot_vault_combo, 1)
+        klay.addLayout(kv)
+
+        kp = QHBoxLayout()
+        lkp = QLabel("Passphrase")
+        lkp.setFixedWidth(120)
+        self.rot_pass_box = _PasswordBox("Current master passphrase")
+        self.rot_pass_box.edit.textChanged.connect(self._update_rotate_validation)
+        kp.addWidget(lkp)
+        kp.addWidget(self.rot_pass_box, 1)
+        klay.addLayout(kp)
+
+        ko = QHBoxLayout()
+        lko = QLabel("2FA Code")
+        lko.setFixedWidth(120)
+        self.rot_otp_edit = QLineEdit()
+        self.rot_otp_edit.setPlaceholderText("6-digit OTP")
+        self.rot_otp_edit.setMaxLength(6)
+        self.rot_otp_edit.setValidator(QRegularExpressionValidator(QRegularExpression(r"\d{0,6}")))
+        self.rot_otp_edit.setFixedWidth(140)
+        self.rot_otp_edit.textChanged.connect(self._update_rotate_validation)
+        self.rot_otp_edit.returnPressed.connect(self._on_rotate_recovery_key)
+        self.rot_val_lbl = QLabel("Select a DPAPI-paired vault, enter passphrase, and enter 6-digit 2FA OTP.")
+        self.rot_val_lbl.setObjectName("NeutralBadge")
+        ko.addWidget(lko)
+        ko.addWidget(self.rot_otp_edit)
+        ko.addWidget(self.rot_val_lbl, 1)
+        klay.addLayout(ko)
+
+        self.btn_rot_execute = QPushButton("Generate New Recovery Key && Revoke Old Key")
+        self.btn_rot_execute.setObjectName("PrimaryBtn")
+        self.btn_rot_execute.setEnabled(False)
+        self.btn_rot_execute.clicked.connect(self._on_rotate_recovery_key)
+        klay.addWidget(self.btn_rot_execute, 0, Qt.AlignmentFlag.AlignLeft)
+
+        kr = QHBoxLayout()
+        lkr = QLabel("New recovery key")
+        lkr.setFixedWidth(120)
+        self.rot_new_key_edit = QLineEdit()
+        self.rot_new_key_edit.setReadOnly(True)
+        self.rot_new_key_edit.setFont(QFont(FONT_MONO, 9))
+        self.rot_new_key_edit.setPlaceholderText("Shown once after rotation — save offline")
+        btn_rot_copy = QPushButton("Copy")
+        btn_rot_copy.setObjectName("SmallPillBtn")
+        btn_rot_copy.clicked.connect(
+            lambda: self._copy_text(self.rot_new_key_edit.text(), "New recovery key")
+        )
+        kr.addWidget(lkr)
+        kr.addWidget(self.rot_new_key_edit, 1)
+        kr.addWidget(btn_rot_copy)
+        klay.addLayout(kr)
+
+        lay.addWidget(rot_card)
         lay.addStretch(1)
-        return page
+        scroll.setWidget(page)
+        outer_lay.addWidget(scroll, 1)
+        return outer
 
     def _build_activity_page(self) -> QWidget:
         page = QWidget()
@@ -2690,6 +2793,7 @@ class SecureLockerWindow(QMainWindow):
 
         if self._target_path and Path(self._target_path).exists():
             self._sync_combo_for_active_target(Path(self._target_path))
+        self._populate_rotate_vaults()
         self._update_action_target_pill()
 
         total = len(self._vault_entries)
@@ -3353,6 +3457,54 @@ class SecureLockerWindow(QMainWindow):
             self.btn_rec_begin.setEnabled(True)
         self.rec_val_lbl.style().unpolish(self.rec_val_lbl)
         self.rec_val_lbl.style().polish(self.rec_val_lbl)
+
+    def _populate_rotate_vaults(self) -> None:
+        if not hasattr(self, "rot_vault_combo"):
+            return
+        cur_vid = self.rot_vault_combo.currentData(Qt.ItemDataRole.UserRole)
+        self.rot_vault_combo.blockSignals(True)
+        try:
+            self.rot_vault_combo.clear()
+            seen_vids: set[str] = set()
+            for item in self._vault_entries:
+                vid = str(item.get("vault_id") or "")
+                if not vid or vid in seen_vids or not item.get("dpapi_state_present"):
+                    continue
+                seen_vids.add(vid)
+                lbl = str(item.get("label") or vid)
+                self.rot_vault_combo.addItem(f"{lbl} ({vid})", vid)
+            if cur_vid:
+                idx = self.rot_vault_combo.findData(cur_vid, Qt.ItemDataRole.UserRole)
+                if idx >= 0:
+                    self.rot_vault_combo.setCurrentIndex(idx)
+        finally:
+            self.rot_vault_combo.blockSignals(False)
+        self._update_rotate_validation()
+
+    def _update_rotate_validation(self) -> None:
+        if not hasattr(self, "rot_vault_combo"):
+            return
+        vid = self.rot_vault_combo.currentData(Qt.ItemDataRole.UserRole)
+        pw = self.rot_pass_box.edit.text()
+        otp = self.rot_otp_edit.text().strip()
+        if not vid:
+            self.rot_val_lbl.setText("No DPAPI-paired vault available on this Windows profile.")
+            self.rot_val_lbl.setObjectName("NeutralBadge")
+            self.btn_rot_execute.setEnabled(False)
+        elif len(pw) < MIN_PASSPHRASE_LEN:
+            self.rot_val_lbl.setText(f"Enter passphrase ({MIN_PASSPHRASE_LEN}+ characters).")
+            self.rot_val_lbl.setObjectName("AmberBadge")
+            self.btn_rot_execute.setEnabled(False)
+        elif len(otp) != 6 or not otp.isdigit():
+            self.rot_val_lbl.setText("Enter live 6-digit 2FA OTP to verify ownership.")
+            self.rot_val_lbl.setObjectName("AmberBadge")
+            self.btn_rot_execute.setEnabled(False)
+        else:
+            self.rot_val_lbl.setText("Verified inputs ready — click Generate New Recovery Key.")
+            self.rot_val_lbl.setObjectName("GreenBadge")
+            self.btn_rot_execute.setEnabled(True)
+        self.rot_val_lbl.style().unpolish(self.rot_val_lbl)
+        self.rot_val_lbl.style().polish(self.rot_val_lbl)
 
     def _on_tick(self) -> None:
         self.totp_ring.set_remaining(totp_seconds_remaining())
@@ -4363,6 +4515,57 @@ class SecureLockerWindow(QMainWindow):
             )
 
         self._run_bg(_do, _done, "Verifying new OTP and restoring DPAPI state...")
+
+    def _on_rotate_recovery_key(self) -> None:
+        if self._busy:
+            return
+        vid = self.rot_vault_combo.currentData(Qt.ItemDataRole.UserRole)
+        pw = self.rot_pass_box.edit.text()
+        otp = self.rot_otp_edit.text().strip()
+        if not vid or len(pw) < MIN_PASSPHRASE_LEN or len(otp) != 6:
+            return
+        st_lock = self.app_lock.get_status()
+        if st_lock.get("enabled"):
+            ok = _verify_pin_modal(
+                self,
+                self.app_lock,
+                f"{APP_NAME} — Application PIN Required",
+                f"Enter your {st_lock['pin_length']}-digit Application PIN before rotating your Recovery Key:",
+            )
+            if not ok:
+                return
+
+        def _do():
+            return self.engine.rotate_recovery_key(vault_id=str(vid), passphrase=pw, otp_code=otp)
+
+        def _done(res: dict[str, Any]) -> None:
+            self.rot_pass_box.edit.clear()
+            self.rot_otp_edit.clear()
+            self.rot_new_key_edit.setText(res["recovery_key"])
+            self._refresh_vaults(select_vault_id=res["vault_id"])
+            self._refresh_activity()
+            c_cnt = len(res.get("updated_containers", []))
+            b_cnt = len(res.get("updated_backups", []))
+            skip_cnt = len(res.get("skipped_paths", []))
+            note = f"Updated {c_cnt} container(s) & {b_cnt} backup(s)."
+            if skip_cnt:
+                note += f" ({skip_cnt} offline/missing path(s) skipped)"
+            self._set_footer(f"New recovery key issued for {res['label']}. {note}")
+            self._push_notification(
+                "Recovery Key Rotated",
+                f"Issued new SLK-REC key for '{res['label']}' ({note}). Old key permanently revoked.",
+                level="success",
+            )
+            QMessageBox.warning(
+                self,
+                APP_NAME,
+                "New Emergency Recovery Key issued and old key permanently revoked!\n\n"
+                f"{note}\n\n"
+                "Save this new key offline now:\n\n"
+                f"{res['recovery_key']}",
+            )
+
+        self._run_bg(_do, _done, "Verifying 2FA, passphrase & re-wrapping containers cleanly...")
 
     def _on_pin_desktop(self) -> None:
         self._run_bg(

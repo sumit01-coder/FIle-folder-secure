@@ -36,9 +36,17 @@ from .constants import (
     SHORTCUT_NAME,
     WINDOWS_RESERVED_NAMES,
 )
-from .crypto_core import build_chunk_aad, decrypt_chunk, encrypt_chunk, zero_bytearray
+from .crypto_core import (
+    build_chunk_aad,
+    decrypt_chunk,
+    derive_dek,
+    derive_pass_key,
+    encrypt_chunk,
+    zero_bytearray,
+)
 from .dpapi import utc_now_iso
 from .exceptions import PathSafetyError, TamperError, ValidationError
+from .fs_guard import has_delete_guard, protect_locked_path, unprotect_locked_path
 
 
 @dataclass
@@ -717,6 +725,154 @@ def unseal_container_to_dest(
             _clear_readonly_and_remove(shortcut)
 
     return header, restored_target
+
+
+def rewrap_container_recovery_wrap(
+    container_path: Path,
+    *,
+    passphrase_bytes: bytes | bytearray,
+    vault_pepper: bytes | bytearray,
+    expected_vault_id: str,
+    new_recovery_wrap: dict[str, Any],
+) -> dict[str, Any]:
+    """Stream re-encrypt chunks in RAM with updated recovery_wrap header (zero plaintext on disk)."""
+    c_path = container_path.resolve()
+    header, old_header_sha256, payload_offset = read_container_header(c_path)
+    vid = str(header["vault_id"])
+    if vid != expected_vault_id:
+        raise ValidationError(
+            f"Container vault_id mismatch: expected {expected_vault_id}, got {vid}."
+        )
+
+    kdf = header["kdf"]
+    salt = base64.b64decode(kdf["salt_b64"].encode("ascii"))
+    chunk_count = int(header["chunk_count"])
+    if chunk_count <= 0:
+        raise TamperError("Container header declares invalid chunk_count <= 0.")
+    expected_sha = str(header["manifest_sha256"])
+
+    new_header = {**header, "recovery_wrap": new_recovery_wrap}
+    new_header_bytes = json.dumps(new_header, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    if len(new_header_bytes) > MAX_HEADER_BYTES:
+        raise ValidationError("Updated container header exceeds 1 MiB limit.")
+    new_header_sha256 = hashlib.sha256(new_header_bytes).digest()
+
+    container_guarded = has_delete_guard(c_path)
+    parent_dir = c_path.parent
+    parent_guarded = has_delete_guard(parent_dir)
+    out_tmp = c_path.with_name(f".{c_path.name}.{os.getpid()}.rewrap.tmp")
+    pass_key: bytearray | None = None
+    dek: bytearray | None = None
+    stream_hasher = hashlib.sha256()
+    file_hasher = hashlib.sha256()
+    unprotected_for_write = False
+
+    try:
+        pass_key = derive_pass_key(
+            passphrase_bytes,
+            salt,
+            n=int(kdf["n"]),
+            r=int(kdf["r"]),
+            p=int(kdf["p"]),
+        )
+        dek = derive_dek(pass_key, vault_pepper, salt, vid)
+
+        # Authenticate chunk 0 in RAM BEFORE altering any ACLs or creating temporary files.
+        with open(c_path, "rb") as probe_fh:
+            probe_fh.seek(payload_offset)
+            nonce0 = _read_exact(probe_fh, NONCE_LEN, "chunk 0 nonce")
+            ct0_len = struct.unpack(">I", _read_exact(probe_fh, 4, "chunk 0 length"))[0]
+            max_ct = int(header.get("chunk_size", CHUNK_SIZE)) + 1024
+            if ct0_len < 16 or ct0_len > max_ct:
+                raise TamperError(f"Invalid ciphertext length {ct0_len} at chunk 0.")
+            ct0 = _read_exact(probe_fh, ct0_len, "chunk 0 payload")
+            aad0 = build_chunk_aad(old_header_sha256, 0, chunk_count == 1)
+            try:
+                decrypt_chunk(dek, nonce0, ct0, aad0)
+            except InvalidTag as exc:
+                raise TamperError(
+                    "Authentication failed at chunk 0 (wrong passphrase or tampered container)."
+                ) from exc
+
+        if container_guarded or parent_guarded:
+            unprotect_locked_path(c_path, folder_path=parent_dir if parent_guarded else None)
+            unprotected_for_write = True
+        else:
+            _clear_readonly_and_remove_ro_only(c_path)
+
+        with open(c_path, "rb") as in_fh, open(out_tmp, "wb") as out_fh:
+            in_fh.seek(payload_offset)
+            out_fh.write(CONTAINER_MAGIC)
+            file_hasher.update(CONTAINER_MAGIC)
+            raw_hlen = struct.pack(">I", len(new_header_bytes))
+            out_fh.write(raw_hlen)
+            file_hasher.update(raw_hlen)
+            out_fh.write(new_header_bytes)
+            file_hasher.update(new_header_bytes)
+
+            for idx in range(chunk_count):
+                is_last = idx == chunk_count - 1
+                nonce_old = _read_exact(in_fh, NONCE_LEN, f"chunk {idx} nonce")
+                raw_len = _read_exact(in_fh, 4, f"chunk {idx} length")
+                ct_len = struct.unpack(">I", raw_len)[0]
+                if ct_len < 16 or ct_len > max_ct:
+                    raise TamperError(f"Invalid ciphertext length {ct_len} at chunk {idx}.")
+                ct_old = _read_exact(in_fh, ct_len, f"chunk {idx} payload")
+
+                aad_old = build_chunk_aad(old_header_sha256, idx, is_last)
+                try:
+                    pt = decrypt_chunk(dek, nonce_old, ct_old, aad_old)
+                except InvalidTag as exc:
+                    raise TamperError(
+                        f"Authentication failed at chunk {idx} (wrong passphrase or tampered container)."
+                    ) from exc
+
+                stream_hasher.update(pt)
+                aad_new = build_chunk_aad(new_header_sha256, idx, is_last)
+                nonce_new, ct_new = encrypt_chunk(dek, pt, aad_new)
+                raw_new_len = struct.pack(">I", len(ct_new))
+                out_fh.write(nonce_new)
+                out_fh.write(raw_new_len)
+                out_fh.write(ct_new)
+                file_hasher.update(nonce_new)
+                file_hasher.update(raw_new_len)
+                file_hasher.update(ct_new)
+
+            if in_fh.read(1) != b"":
+                raise TamperError("Container has unexpected trailing data after final chunk.")
+            if stream_hasher.hexdigest() != expected_sha:
+                raise TamperError("Manifest SHA-256 mismatch while re-wrapping recovery header.")
+
+            out_fh.flush()
+            os.fsync(out_fh.fileno())
+
+        # Verify every new chunk tag, EOF, and stream hash BEFORE replacing original container.
+        verify_container_with_dek(out_tmp, dek)
+        os.replace(out_tmp, c_path)
+
+        return {
+            "container_path": str(c_path),
+            "size_bytes": int(c_path.stat().st_size),
+            "sha256": file_hasher.hexdigest(),
+        }
+    finally:
+        zero_bytearray(pass_key)
+        zero_bytearray(dek)
+        if out_tmp.exists():
+            try:
+                out_tmp.unlink()
+            except OSError:
+                pass
+        if unprotected_for_write and (container_guarded or parent_guarded):
+            protect_locked_path(c_path, folder_path=parent_dir if parent_guarded else None)
+
+
+def _clear_readonly_and_remove_ro_only(path: Path) -> None:
+    if path.exists():
+        try:
+            os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+        except OSError:
+            pass
 
 
 def _merge_move(src: Path, dst: Path) -> None:
