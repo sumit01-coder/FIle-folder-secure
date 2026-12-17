@@ -1,5 +1,10 @@
 # SecureLocker Changelog
 
+## v1.0.10
+- **Fixed:** Fixed ISO/IEC 18004 QR code format-bit ordering (MSB-first) and preserved the fixed Dark Module in `qr_pure.py` so **Pair Google Authenticator** and **Recovery** QR codes scan cleanly across every QR Version 1–10.
+- **Improved:** Implemented full 4-rule ISO/IEC 18004 mask penalty scoring (preventing finder-like false patterns), pure `#000000` on `#FFFFFF` integer pixel scaling, and a 4-module ISO quiet zone inside larger `216x216` preview frames.
+- **Verified:** Added automated `cv2.QRCodeDetector` + fixed Dark Module round-trip tests covering `otpauth://totp/...` provisioning URIs across all supported QR sizes.
+
 ## v1.0.9
 - **New:** Expanded Troubleshooter & Health Diagnostics from 8 to 12 bug-finding checks (App Lock PIN state, updater cache `.tmp` cleanup, live container NTFS Delete-Guard audit, DPAPI lockout/catalog verification, exact missing container paths & 1-click **View Backups**).
 - **Security:** Wired SignPath Foundation OSS Authenticode code signing (`--noupx`, Inno Setup `SignedUninstaller`, `verify_windows_authenticode`, and `authenticode_signed` manifest enforcement).
