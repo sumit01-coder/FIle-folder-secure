@@ -598,6 +598,7 @@ class SecureLockerWindow(QMainWindow):
             self.engine.store.load_settings().get("timeline_tz", "system")
         )
         self._last_tz_badge: str = tz_badge_text(self._timeline_pref)
+        self._last_index_mtime_ns: int = 0
         self._thread: QThread | None = None
         self._worker: _Worker | None = None
         self._bg_jobs: list[tuple[QThread, _Worker]] = []
@@ -2601,7 +2602,15 @@ class SecureLockerWindow(QMainWindow):
 
     # ---- Vault Data & Table ----
 
+    def _get_index_mtime_ns(self) -> int:
+        try:
+            p = self.engine.store.index_path
+            return p.stat().st_mtime_ns if p.is_file() else 0
+        except OSError:
+            return 0
+
     def _refresh_vaults(self, select_vault_id: str | None = None) -> None:
+        self._last_index_mtime_ns = self._get_index_mtime_ns()
         self._vault_entries = self.engine.list_vaults()
         self._snapshot_entries = self.engine.list_backups()
         self._deleted_entries = self.engine.list_deleted_files(include_recovered=False)
@@ -2992,6 +3001,20 @@ class SecureLockerWindow(QMainWindow):
             return
         rec_id = str(entry.get("record_id") or entry.get("vault_id") or "")
         label = str(entry.get("label") or rec_id)
+        latest = next(
+            (v for v in self.engine.list_vaults() if v.get("record_id") == rec_id),
+            None,
+        )
+        if latest is None:
+            self._refresh_vaults()
+            self._refresh_activity()
+            self._update_action_controls()
+            self._set_footer(f"'{label}' was already removed — vault list refreshed.")
+            return
+        entry = latest
+        rec_id = str(entry.get("record_id") or entry.get("vault_id") or "")
+        label = str(entry.get("label") or rec_id)
+
         if entry.get("status") == "locked" and entry.get("container_exists"):
             QMessageBox.warning(
                 self,
@@ -3018,7 +3041,13 @@ class SecureLockerWindow(QMainWindow):
         try:
             self.engine.remove_vault_entry(rec_id)
         except Exception as exc:
-            QMessageBox.warning(self, APP_NAME, str(exc))
+            self._refresh_vaults()
+            self._refresh_activity()
+            self._update_action_controls()
+            if "was not found" in str(exc).lower():
+                self._set_footer(f"'{label}' was already removed — vault list refreshed.")
+            else:
+                QMessageBox.warning(self, APP_NAME, str(exc))
             return
 
         cur_norm = (self._target_path or "").strip().lower()
@@ -3312,6 +3341,11 @@ class SecureLockerWindow(QMainWindow):
             self._refresh_vaults()
             self._refresh_activity()
             self._set_footer(f"System timeline updated automatically to {cur_badge}.")
+        cur_idx_mtime = self._get_index_mtime_ns()
+        if cur_idx_mtime != getattr(self, "_last_index_mtime_ns", cur_idx_mtime) and not self._busy:
+            self._refresh_vaults()
+            self._refresh_activity()
+            self._update_action_controls()
 
     def _on_enter_in_action(self) -> None:
         if self.btn_unlock.isVisible() and self.btn_unlock.isEnabled():

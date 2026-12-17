@@ -227,6 +227,11 @@ class NamedVaultsAndRecoveryIntelTests(unittest.TestCase):
             combo_items = [win.vault_combo.itemText(i) for i in range(win.vault_combo.count())]
             self.assertNotIn("verdant-coach", combo_items)
             self.assertTrue(keep_file.is_file())
+
+            # Clicking Remove on a stale/already-removed row refreshes cleanly without error dialog
+            with mock.patch.object(QMessageBox, "warning") as mock_warn:
+                win._remove_vault_entry(entry)
+                mock_warn.assert_not_called()
         finally:
             win._exit_application()
 
