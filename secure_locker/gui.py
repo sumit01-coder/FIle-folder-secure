@@ -195,27 +195,32 @@ def _verify_pin_modal(
     return dlg.exec() == QDialog.DialogCode.Accepted
 
 
-def _render_qr_pixmap(uri: str, size: int = 160) -> QPixmap:
-    """Render pure-Python QR matrix into a crisp QPixmap with white quiet zone."""
+def _render_qr_pixmap(uri: str, size: int = 208) -> QPixmap:
+    """Render pure-Python QR matrix into a crisp QPixmap with ISO quiet zone."""
     mat = generate_qr_matrix(uri)
     n = len(mat)
-    quiet = 2
+    quiet = 4
     total = n + quiet * 2
-    cell = max(3, size // total)
+    cell = max(2, size // total)
     dim = cell * total
-    img = QImage(dim, dim, QImage.Format.Format_RGB32)
+    out_dim = max(size, dim)
+    offset = (out_dim - dim) // 2
+    img = QImage(out_dim, out_dim, QImage.Format.Format_RGB32)
     img.fill(QColor("#FFFFFF"))
     painter = QPainter(img)
     painter.setPen(Qt.PenStyle.NoPen)
-    painter.setBrush(QColor("#0F172A"))
+    painter.setBrush(QColor("#000000"))
     for r, row in enumerate(mat):
         for c, dark in enumerate(row):
             if dark:
-                painter.drawRect((c + quiet) * cell, (r + quiet) * cell, cell, cell)
+                painter.drawRect(
+                    offset + (c + quiet) * cell,
+                    offset + (r + quiet) * cell,
+                    cell,
+                    cell,
+                )
     painter.end()
-    return QPixmap.fromImage(img).scaled(
-        size, size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.FastTransformation
-    )
+    return QPixmap.fromImage(img)
 
 
 class _Worker(QObject):
@@ -1426,7 +1431,7 @@ class SecureLockerWindow(QMainWindow):
         qr_row = QHBoxLayout()
         qr_row.setSpacing(16)
         self.pair_qr_lbl = QLabel("QR preview")
-        self.pair_qr_lbl.setFixedSize(158, 158)
+        self.pair_qr_lbl.setFixedSize(216, 216)
         self.pair_qr_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.pair_qr_lbl.setStyleSheet(
             "background: #FFFFFF; border: 1px solid #CBD5E1; border-radius: 10px; color: #64748B;"
@@ -1550,7 +1555,7 @@ class SecureLockerWindow(QMainWindow):
         qr_row = QHBoxLayout()
         qr_row.setSpacing(16)
         self.rec_qr_lbl = QLabel("New QR")
-        self.rec_qr_lbl.setFixedSize(158, 158)
+        self.rec_qr_lbl.setFixedSize(216, 216)
         self.rec_qr_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.rec_qr_lbl.setStyleSheet(
             "background: #FFFFFF; border: 1px solid #CBD5E1; border-radius: 10px; color: #64748B;"
@@ -4255,7 +4260,7 @@ class SecureLockerWindow(QMainWindow):
             self._pending_pairing = pending
             self.pair_b32_edit.setText(pending.totp_secret_b32)
             self.pair_rec_edit.clear()
-            self.pair_qr_lbl.setPixmap(_render_qr_pixmap(pending.otpauth_uri, 152))
+            self.pair_qr_lbl.setPixmap(_render_qr_pixmap(pending.otpauth_uri, 208))
             self.btn_pair_complete.setEnabled(True)
             self.pair_otp_edit.setFocus()
             self._set_footer("Scan QR in Google Authenticator and enter the 6-digit code.")
@@ -4301,7 +4306,7 @@ class SecureLockerWindow(QMainWindow):
         def _done(pending: PendingRecovery) -> None:
             self._pending_recovery = pending
             self.rec_b32_edit.setText(pending.totp_secret_b32)
-            self.rec_qr_lbl.setPixmap(_render_qr_pixmap(pending.otpauth_uri, 152))
+            self.rec_qr_lbl.setPixmap(_render_qr_pixmap(pending.otpauth_uri, 208))
             self.btn_rec_complete.setEnabled(True)
             self.rec_otp_edit.setFocus()
             self._set_footer("Recovery key verified. Scan new QR and enter 6-digit code.")

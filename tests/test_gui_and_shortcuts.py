@@ -44,8 +44,38 @@ class GuiAndShortcutsTests(unittest.TestCase):
         self.assertTrue(all(mat[0][c] for c in range(7)))
         self.assertTrue(all(mat[6][c] for c in range(7)))
         self.assertTrue(mat[3][3])
+        # Mandatory ISO/IEC 18004 fixed Dark Module at (4 * V + 9, 8) = (n - 8, 8)
+        self.assertTrue(mat[n - 8][8])
         ascii_qr = render_qr_ascii(uri)
         self.assertIn("█", ascii_qr)
+
+        # Decode generated QR matrix & rendered GUI pixmap across Versions 1-10 if cv2 is present.
+        try:
+            import cv2  # type: ignore
+            import numpy as np  # type: ignore
+        except ImportError:
+            cv2 = None
+            np = None
+        if cv2 is not None and np is not None:
+            _qt_app = QApplication.instance() or QApplication([])
+            det = cv2.QRCodeDetector()
+            samples = [
+                "short",
+                "otpauth://totp/SecureLocker:Test?secret=" + ("A" * 16) + "&issuer=SecureLocker",
+                uri,
+                build_otpauth_uri("A" * 32, "SampleVault (000000000000)"),
+                "A" * 210,
+            ]
+            for sample in samples:
+                pm = _render_qr_pixmap(sample, 208)
+                qimg = pm.toImage()
+                arr = (
+                    np.frombuffer(qimg.constBits(), np.uint8)
+                    .reshape((qimg.height(), qimg.width(), 4))[:, :, :3]
+                    .copy()
+                )
+                decoded, _, _ = det.detectAndDecode(arr)
+                self.assertEqual(decoded, sample)
 
     def test_windows_shortcut_and_runtime_sync(self) -> None:
         if os.name != "nt":

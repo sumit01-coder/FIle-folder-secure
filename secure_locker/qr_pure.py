@@ -274,7 +274,8 @@ def _apply_mask_and_format(
 
     fbits = _bch_format(mask_idx)
     for i in range(15):
-        bit = (fbits >> i) & 1
+        # ISO/IEC 18004 places bit 14 (MSB) at index 0 through bit 0 (LSB) at index 14.
+        bit = (fbits >> (14 - i)) & 1
         if i < 6:
             grid[8][i] = bit
         elif i < 8:
@@ -284,7 +285,7 @@ def _apply_mask_and_format(
         else:
             grid[14 - i][8] = bit
 
-        if i < 8:
+        if i < 7:
             grid[size - 1 - i][8] = bit
         else:
             grid[8][size - 15 + i] = bit
@@ -295,6 +296,7 @@ def _apply_mask_and_format(
 def _penalty_score(grid: list[list[int]]) -> int:
     size = len(grid)
     score = 0
+    # Rule 1: 5+ consecutive same-color modules in rows or columns
     for r in range(size):
         run = 1
         for c in range(1, size):
@@ -317,11 +319,33 @@ def _penalty_score(grid: list[list[int]]) -> int:
                 run = 1
         if run >= 5:
             score += 3 + (run - 5)
+    # Rule 2: 2x2 blocks of same color
     for r in range(size - 1):
         for c in range(size - 1):
             v = grid[r][c]
             if v == grid[r][c + 1] == grid[r + 1][c] == grid[r + 1][c + 1]:
                 score += 3
+    # Rule 3: Finder-like 1:1:3:1:1 patterns (with 4-module light margin on either side)
+    pat_a = [1, 0, 1, 1, 1, 0, 1, 0, 0, 0, 0]
+    pat_b = [0, 0, 0, 0, 1, 0, 1, 1, 1, 0, 1]
+    for r in range(size):
+        row = grid[r]
+        for c in range(size - 10):
+            seg = row[c : c + 11]
+            if seg == pat_a or seg == pat_b:
+                score += 40
+    for c in range(size):
+        col = [grid[r][c] for r in range(size)]
+        for r in range(size - 10):
+            seg = col[r : r + 11]
+            if seg == pat_a or seg == pat_b:
+                score += 40
+    # Rule 4: Dark/light ratio deviation from 50%
+    dark = sum(sum(row) for row in grid)
+    pct = (dark * 100) // (size * size)
+    prev5 = (pct // 5) * 5
+    next5 = prev5 + 5
+    score += min(abs(prev5 - 50) // 5, abs(next5 - 50) // 5) * 10
     return score
 
 
