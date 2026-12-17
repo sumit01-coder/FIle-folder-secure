@@ -155,6 +155,28 @@ class CrashGuardAndDoctorTests(unittest.TestCase):
         finally:
             win.close()
 
+    def test_benign_win_com_seh_filtered_while_real_access_violation_kept(self) -> None:
+        crash_dir = self.state_dir / "crash_reports"
+        crash_dir.mkdir(parents=True, exist_ok=True)
+        fault_log = crash_dir / "native_fault.log"
+
+        fault_log.write_text(
+            "Windows fatal exception: code 0x8001010d\n\n"
+            'Current thread 0x00001234:\n  File "secure_locker\\gui.py", line 5531 in main\n',
+            encoding="utf-8",
+        )
+        self.assertEqual(list_crash_reports(self.state_dir), [])
+        self.assertFalse(fault_log.exists())
+
+        fault_log.write_text(
+            "Windows fatal exception: code 0xc0000005\n\n"
+            'Current thread 0x00001234:\n  File "secure_locker\\gui.py", line 5531 in main\n',
+            encoding="utf-8",
+        )
+        reports = list_crash_reports(self.state_dir)
+        self.assertEqual(len(reports), 1)
+        self.assertEqual(reports[0]["exception_type"], "NativeSegfaultOrAbort")
+
 
 if __name__ == "__main__":
     unittest.main()

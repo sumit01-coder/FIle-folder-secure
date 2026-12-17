@@ -41,6 +41,15 @@ _RE_KV_SECRET = re.compile(
 )
 _RE_WIN_USER = re.compile(r"([A-Za-z]:\\+Users\\+)([^\\/\s\"']+)", re.IGNORECASE)
 _RE_POSIX_USER = re.compile(r"(/(?:Users|home)/)([^/\s\"']+)")
+_RE_WIN_FATAL_CODE = re.compile(r"Windows fatal exception:\s*code\s+(0x[0-9a-fA-F]+)")
+# Handled Win32/COM/RPC/debug first-chance SEH codes logged by CPython faulthandler VEH on Windows GUI apps.
+_BENIGN_WIN_SEH_CODES = frozenset({"0x8001010d", "0x80010108", "0x40010006", "0x406d1388"})
+
+
+def _is_benign_win_fault_log(txt: str) -> bool:
+    """Return True when native_fault.log contains only handled Win32 COM/RPC/debug SEH codes."""
+    codes = [m.lower() for m in _RE_WIN_FATAL_CODE.findall(txt)]
+    return bool(codes) and all(c in _BENIGN_WIN_SEH_CODES for c in codes)
 
 
 def get_crash_dir(state_root: str | os.PathLike[str] | None = None) -> Path:
@@ -202,18 +211,27 @@ def list_crash_reports(state_root: str | os.PathLike[str] | None = None) -> list
         except OSError:
             txt = ""
         if txt.strip():
-            reports.append(
-                {
-                    "file_name": fault_log.name,
-                    "recorded_utc": datetime.fromtimestamp(
-                        fault_log.stat().st_mtime, tz=timezone.utc
-                    ).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                    "context": "native_fault",
-                    "exception_type": "NativeSegfaultOrAbort",
-                    "exception_message": "faulthandler recorded a fatal native stack trace.",
-                    "traceback": sanitize_crash_text(txt),
-                }
-            )
+            if _is_benign_win_fault_log(txt):
+                with _LOCK:
+                    was_active = _FAULT_FILE is not None
+                if not was_active:
+                    try:
+                        fault_log.unlink()
+                    except OSError:
+                        pass
+            else:
+                reports.append(
+                    {
+                        "file_name": fault_log.name,
+                        "recorded_utc": datetime.fromtimestamp(
+                            fault_log.stat().st_mtime, tz=timezone.utc
+                        ).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "context": "native_fault",
+                        "exception_type": "NativeSegfaultOrAbort",
+                        "exception_message": "faulthandler recorded a fatal native stack trace.",
+                        "traceback": sanitize_crash_text(txt),
+                    }
+                )
     return reports
 
 

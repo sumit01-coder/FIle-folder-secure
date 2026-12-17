@@ -5503,7 +5503,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     store = VaultStateStore(args.state_dir)
-    install_crash_handlers(args.state_dir, enable_qt=True, enable_faulthandler=True)
+    # Disable CPython Windows VEH faulthandler in Qt GUI so handled COM/RPC SEH (0x8001010d) isn't logged as a crash.
+    install_crash_handlers(args.state_dir, enable_qt=True, enable_faulthandler=(os.name != "nt"))
     app.aboutToQuit.connect(uninstall_crash_handlers)
     saved_theme = str(store.load_settings().get("theme", "light"))
     chosen_theme = args.theme or (saved_theme if saved_theme in PALETTES else "light")
