@@ -18,11 +18,12 @@ sys.dont_write_bytecode = True
 
 import cryptography
 from PySide6 import __version__ as PYSIDE_VERSION
-from PySide6.QtCore import QObject, QRectF, QRegularExpression, Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtCore import QObject, QRectF, QRegularExpression, Qt, QThread, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import (
     QAction,
     QCloseEvent,
     QColor,
+    QDesktopServices,
     QDragEnterEvent,
     QDropEvent,
     QFont,
@@ -77,6 +78,13 @@ from .constants import (
     MIN_PASSPHRASE_LEN,
     TOTP_PERIOD,
 )
+from .crash_guard import (
+    build_github_issue_markdown,
+    build_github_issue_url,
+    install_crash_handlers,
+    record_exception,
+    uninstall_crash_handlers,
+)
 from .crypto_core import assess_passphrase_strength, totp_seconds_remaining
 from .desktop_shell import (
     SingleInstanceBridge,
@@ -86,6 +94,7 @@ from .desktop_shell import (
 )
 from .diagnostics import apply_diagnostic_fix, export_diagnostic_report, run_diagnostics
 from .dpapi import VaultStateStore
+from .exceptions import VaultError
 from .icons import render_app_icon, render_svg_icon, render_svg_pixmap, resolve_asset_path
 from .qr_pure import generate_qr_matrix
 from .shortcuts import (
@@ -236,6 +245,13 @@ class _Worker(QObject):
             res = self._fn()
             self.finished.emit(res)
         except Exception as exc:
+            if not isinstance(exc, VaultError):
+                try:
+                    record_exception(
+                        type(exc), exc, exc.__traceback__, context="gui_worker"
+                    )
+                except Exception:
+                    pass
             self.failed.emit(str(exc))
 
 
@@ -604,6 +620,7 @@ class SecureLockerWindow(QMainWindow):
         )
         self._last_tz_badge: str = tz_badge_text(self._timeline_pref)
         self._last_index_mtime_ns: int = 0
+        self._latest_health_report: dict[str, Any] | None = None
         self._thread: QThread | None = None
         self._worker: _Worker | None = None
         self._bg_jobs: list[tuple[QThread, _Worker]] = []
@@ -807,6 +824,7 @@ class SecureLockerWindow(QMainWindow):
         self._set_app_locked(False)
         self._set_footer("Application unlocked with PIN.")
         QTimer.singleShot(350, self._maybe_announce_just_updated)
+        QTimer.singleShot(900, self._maybe_run_startup_health_check)
 
     def _position_toast(self) -> None:
         if hasattr(self, "toast_banner"):
@@ -1918,6 +1936,12 @@ class SecureLockerWindow(QMainWindow):
         self.chk_auto_updates.setChecked(bool(settings.get("auto_check_updates", False)))
         lay.addWidget(self.chk_auto_updates)
 
+        self.chk_auto_health = QCheckBox(
+            "Automatically run local 13-point health & crash check on startup (zero cloud upload)"
+        )
+        self.chk_auto_health.setChecked(bool(settings.get("auto_health_check", True)))
+        lay.addWidget(self.chk_auto_health)
+
         self._refresh_app_lock_ui()
 
         # Connect persistence signals after all widgets exist
@@ -1929,6 +1953,7 @@ class SecureLockerWindow(QMainWindow):
         self.spin_retention_days.valueChanged.connect(lambda _v: self._save_protection_settings())
         self.chk_minimize_tray.toggled.connect(self._save_protection_settings)
         self.chk_auto_updates.toggled.connect(self._save_protection_settings)
+        self.chk_auto_health.toggled.connect(self._save_protection_settings)
         self.chk_pin_launch.toggled.connect(self._on_pin_flags_changed)
         self.chk_pin_delete.toggled.connect(self._on_pin_flags_changed)
 
@@ -3402,7 +3427,6 @@ class SecureLockerWindow(QMainWindow):
         self._set_footer(f"Copied {label} to clipboard.")
 
     def _set_footer(self, text: str, tone: str = "ok") -> None:
-        dot_color = {"ok": "#22C55E", "busy": "#F59E0B", "error": "#EF4444"}.get(tone, "#22C55E")
         self.footer_status.setText(f"●  {text}")
         self.footer_status.setStyleSheet(
             f"font-size: 11.5px; font-weight: 500; color: {self.palette.text_secondary};"
@@ -4097,6 +4121,7 @@ class SecureLockerWindow(QMainWindow):
                 "secondary_backup_dir": self.mirror_dir_edit.text().strip(),
                 "minimize_to_tray": min_tray,
                 "auto_check_updates": self.chk_auto_updates.isChecked(),
+                "auto_health_check": self.chk_auto_health.isChecked(),
                 "timeline_tz": self._timeline_pref,
                 "theme": self.palette.name,
             }
@@ -4515,7 +4540,6 @@ class SecureLockerWindow(QMainWindow):
                 empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
                 l_lay.addWidget(empty)
             else:
-                p = self.palette
                 for n in self._notifications:
                     card = QFrame()
                     card.setObjectName("SurfaceCard")
@@ -4625,15 +4649,15 @@ class SecureLockerWindow(QMainWindow):
         dlg = QDialog(self)
         dlg.setWindowTitle(f"{APP_NAME} — Troubleshooter & Health Diagnostics")
         dlg.setWindowIcon(render_app_icon("brand_shield"))
-        dlg.resize(660, 530)
+        dlg.resize(760, 540)
         lay = QVBoxLayout(dlg)
         lay.setSpacing(10)
 
-        hdr = QLabel("Non-destructive 12-point system, DPAPI, 2FA clock, ACL, App Lock, updater & backup audit (zero secrets logged):")
+        hdr = QLabel("Non-destructive 13-point system, DPAPI, 2FA clock, crash log, ACL, App Lock, updater & backup audit (zero secrets logged):")
         hdr.setWordWrap(True)
         lay.addWidget(hdr)
 
-        summary_lbl = QLabel("Running 12-point system diagnostics...")
+        summary_lbl = QLabel("Running 13-point system diagnostics...")
         summary_lbl.setStyleSheet("font-weight: 700; font-size: 12.5px;")
         lay.addWidget(summary_lbl)
 
@@ -4703,6 +4727,7 @@ class SecureLockerWindow(QMainWindow):
                     "sync_runtime": "Sync Now",
                     "clean_update_tmp": "Clean .tmp",
                     "open_backups_tab": "View Backups",
+                    "clear_crash_reports": "Clear Logs",
                 }
                 fix_act = chk.get("fix_action", "")
                 if fix_act:
@@ -4721,15 +4746,20 @@ class SecureLockerWindow(QMainWindow):
                 cl.addWidget(det)
                 list_lay.addWidget(card)
             list_lay.addStretch(1)
+            self._apply_startup_health_report(rep, notify=False)
             b_rerun.setEnabled(True)
             b_exp.setEnabled(True)
+            b_copy_issue.setEnabled(True)
+            b_gh_issue.setEnabled(True)
 
         def _populate() -> None:
             if dlg_closed:
                 return
             b_rerun.setEnabled(False)
             b_exp.setEnabled(False)
-            summary_lbl.setText("Running 12-point system, DPAPI, ACL, App Lock & SHA-256 diagnostics...")
+            b_copy_issue.setEnabled(False)
+            b_gh_issue.setEnabled(False)
+            summary_lbl.setText("Running 13-point system, DPAPI, crash log, ACL, App Lock & SHA-256 diagnostics...")
 
             def _fail(msg: str) -> None:
                 if not dlg_closed:
@@ -4751,6 +4781,24 @@ class SecureLockerWindow(QMainWindow):
             _populate()
             self._set_footer(msg)
 
+        def _copy_issue_md() -> None:
+            rep = latest_report or self._latest_health_report
+            md = build_github_issue_markdown(rep, state_root=self.engine.store.root)
+            QApplication.clipboard().setText(md)
+            self._set_footer("Copied secret-scrubbed GitHub issue report to clipboard.")
+            self._push_notification(
+                "Issue Report Copied",
+                "Sanitized diagnostics and traceback copied to clipboard (zero secrets).",
+                level="info",
+            )
+
+        def _open_gh_issue() -> None:
+            rep = latest_report or self._latest_health_report
+            url, md = build_github_issue_url(rep, state_root=self.engine.store.root)
+            QApplication.clipboard().setText(md)
+            QDesktopServices.openUrl(QUrl(url))
+            self._set_footer("Opened GitHub Issues form (full scrubbed markdown also copied to clipboard).")
+
         btns = QHBoxLayout()
         b_rerun = QPushButton("Re-Run Checks")
         b_rerun.setObjectName("PrimaryBtn")
@@ -4758,11 +4806,19 @@ class SecureLockerWindow(QMainWindow):
         b_exp = QPushButton("Export Report (No Secrets)")
         b_exp.setObjectName("SecondaryBtn")
         b_exp.clicked.connect(lambda: self._export_diagnostics_action(latest_report))
+        b_copy_issue = QPushButton("Copy Issue Summary")
+        b_copy_issue.setObjectName("SecondaryBtn")
+        b_copy_issue.clicked.connect(_copy_issue_md)
+        b_gh_issue = QPushButton("Report Issue on GitHub...")
+        b_gh_issue.setObjectName("SecondaryBtn")
+        b_gh_issue.clicked.connect(_open_gh_issue)
         b_cls = QPushButton("Close")
         b_cls.setObjectName("SecondaryBtn")
         b_cls.clicked.connect(dlg.accept)
         btns.addWidget(b_rerun)
         btns.addWidget(b_exp)
+        btns.addWidget(b_copy_issue)
+        btns.addWidget(b_gh_issue)
         btns.addStretch(1)
         btns.addWidget(b_cls)
         lay.addLayout(btns)
@@ -5312,6 +5368,57 @@ class SecureLockerWindow(QMainWindow):
             "<b>License:</b> MIT License</p>",
         )
 
+    def _apply_startup_health_report(
+        self, report: dict[str, Any], *, notify: bool = True
+    ) -> None:
+        self._latest_health_report = report
+        cnt = report.get("counts", {})
+        fails = int(cnt.get("fail", 0))
+        warns = int(cnt.get("warn", 0))
+        checks = list(report.get("checks", []))
+        crash_chk = next((c for c in checks if c.get("key") == "runtime_crashes"), None)
+        has_crashes = bool(crash_chk and crash_chk.get("status") != "pass")
+
+        if fails > 0:
+            self.sys_title.setText("Issue Detected")
+            self.sys_sub.setText(f"● {fails} check(s) failed — Review")
+            self.sys_sub.setStyleSheet("font-size: 10.5px; color: #DC2626; font-weight: 700;")
+        elif warns > 0 and (
+            has_crashes or self.sys_title.text() in ("All Systems Secure", "Health Attention")
+        ):
+            self.sys_title.setText("Health Attention")
+            self.sys_sub.setText(f"● {warns} warning(s) — Review")
+            self.sys_sub.setStyleSheet("font-size: 10.5px; color: #D97706; font-weight: 600;")
+        elif fails == 0 and warns == 0 and self.sys_title.text() in ("Issue Detected", "Health Attention"):
+            self.sys_title.setText("All Systems Secure")
+            self.sys_sub.setText("● Ready to use")
+            self.sys_sub.setStyleSheet("font-size: 10.5px; color: #16A34A; font-weight: 600;")
+
+        if notify and (fails > 0 or has_crashes):
+            flagged = [c["title"] for c in checks if c.get("status") in ("fail", "warn")]
+            summary = ", ".join(flagged[:3]) if flagged else "Check Troubleshooter for details."
+            self._push_notification(
+                "Automatic Bug / Health Alert",
+                f"{fails} failed, {warns} warning(s): {summary}",
+                level="error" if fails > 0 else "warn",
+                action_key="troubleshooter",
+                action_label="Open Troubleshooter",
+                dedupe_key=f"startup_health_{fails}_{warns}_{has_crashes}",
+                show_toast=not self.isHidden(),
+            )
+
+    def _maybe_run_startup_health_check(self) -> None:
+        if self._app_locked:
+            return
+        cfg = self.engine.store.load_settings()
+        if not bool(cfg.get("auto_health_check", True)):
+            return
+        self._spawn_job(
+            lambda: run_diagnostics(self.engine),
+            lambda rep: self._apply_startup_health_report(rep, notify=True),
+            None,
+        )
+
     def _maybe_auto_check_updates(self) -> None:
         cfg = self.engine.store.load_settings()
         if not cfg.get("auto_check_updates", False):
@@ -5396,6 +5503,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     store = VaultStateStore(args.state_dir)
+    install_crash_handlers(args.state_dir, enable_qt=True, enable_faulthandler=True)
+    app.aboutToQuit.connect(uninstall_crash_handlers)
     saved_theme = str(store.load_settings().get("theme", "light"))
     chosen_theme = args.theme or (saved_theme if saved_theme in PALETTES else "light")
 
@@ -5417,6 +5526,7 @@ def main(argv: list[str] | None = None) -> int:
 
     win.show()
     QTimer.singleShot(900, win._maybe_announce_just_updated)
+    QTimer.singleShot(1800, win._maybe_run_startup_health_check)
     QTimer.singleShot(2500, win._maybe_auto_check_updates)
     return app.exec()
 

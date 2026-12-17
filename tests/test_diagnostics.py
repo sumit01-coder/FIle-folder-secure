@@ -56,8 +56,9 @@ class DiagnosticsTests(unittest.TestCase):
         # Before syncing AppData runtime, runtime_shortcuts check warns with sync_runtime fix
         rep = run_diagnostics(self.engine)
         checks_by_key = {c["key"]: c for c in rep["checks"]}
-        self.assertEqual(len(rep["checks"]), 12)
+        self.assertEqual(len(rep["checks"]), 13)
         self.assertEqual(checks_by_key["crypto_runtime"]["status"], "pass")
+        self.assertEqual(checks_by_key["runtime_crashes"]["status"], "pass")
         self.assertEqual(checks_by_key["state_storage"]["status"], "pass")
         self.assertEqual(checks_by_key["backup_integrity"]["status"], "pass")
         self.assertEqual(checks_by_key["app_lock_health"]["status"], "pass")
@@ -84,7 +85,7 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertNotIn(pending.totp_secret_b32, raw_txt)
         self.assertNotIn("secret_notes.txt", raw_txt)
         parsed = json.loads(raw_txt)
-        self.assertEqual(len(parsed["checks"]), 12)
+        self.assertEqual(len(parsed["checks"]), 13)
 
         # Missing locked container reports exact path + open_backups_tab action
         c_file = Path(lock_res["container_path"])

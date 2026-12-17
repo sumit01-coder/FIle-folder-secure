@@ -12,6 +12,8 @@ sys.dont_write_bytecode = True
 
 from .app_lock import AppLockManager
 from .constants import MIN_PASSPHRASE_LEN
+from .crash_guard import install_crash_handlers, record_exception, uninstall_crash_handlers
+from .diagnostics import apply_diagnostic_fix, run_diagnostics
 from .exceptions import VaultError
 from .qr_pure import render_qr_ascii
 from .shortcuts import (
@@ -166,12 +168,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_al_ver = al_sub.add_parser("verify", help="Verify Application PIN.")
     p_al_ver.add_argument("--pin", default=None, help="PIN to verify.")
 
+    p_doc = sub.add_parser(
+        "doctor",
+        help="Run 13-point self-diagnostics (including scrubbed crash logs) and optional safe auto-fixes.",
+    )
+    p_doc.add_argument("--json", action="store_true", help="Output diagnostic report as JSON.")
+    p_doc.add_argument(
+        "--fix",
+        action="store_true",
+        help="Apply safe automated fixes (sync_runtime, clean_update_tmp, clear_crash_reports, prune_backups).",
+    )
+
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    install_crash_handlers(args.state_dir, enable_qt=False, enable_faulthandler=False)
     engine = VaultEngine(state_root=args.state_dir)
 
     try:
@@ -324,12 +338,50 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps({"verified": True}, indent=2))
                 return 0
 
+        if args.command == "doctor":
+            rep = run_diagnostics(engine)
+            applied_fixes: list[str] = []
+            if args.fix:
+                safe_fixes = {"sync_runtime", "clean_update_tmp", "clear_crash_reports", "prune_backups"}
+                for chk in rep["checks"]:
+                    act = str(chk.get("fix_action") or "")
+                    if chk.get("status") in ("warn", "fail") and act in safe_fixes:
+                        applied_fixes.append(apply_diagnostic_fix(engine, act))
+                if applied_fixes:
+                    rep = run_diagnostics(engine)
+            if args.json:
+                out = dict(rep)
+                if applied_fixes:
+                    out["applied_fixes"] = applied_fixes
+                print(json.dumps(out, indent=2))
+            else:
+                cnt = rep["counts"]
+                print(
+                    f"SecureLocker Doctor v{rep['app_version']}: "
+                    f"{cnt['pass']} pass | {cnt['warn']} warn | {cnt['fail']} fail"
+                )
+                for chk in rep["checks"]:
+                    print(f"  [{chk['status'].upper():4s}] {chk['title']}: {chk['summary']}")
+                for msg in applied_fixes:
+                    print(f"  [FIX ] {msg}")
+            return 1 if rep["counts"]["fail"] > 0 else 0
+
     except VaultError as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:
         print("\n[ABORTED]", file=sys.stderr)
         return 130
+    except Exception as exc:
+        report_path = record_exception(
+            type(exc), exc, exc.__traceback__, context=f"cli:{args.command}", state_root=args.state_dir
+        )
+        print(f"[BUG] Unexpected error: {exc}", file=sys.stderr)
+        if report_path is not None:
+            print(f"Sanitized crash report saved: {report_path}", file=sys.stderr)
+        return 1
+    finally:
+        uninstall_crash_handlers()
     return 0
 
 

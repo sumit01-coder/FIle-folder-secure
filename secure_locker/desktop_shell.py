@@ -56,47 +56,49 @@ class SingleInstanceBridge:
         if not srv.listen(self.server_name):
             return False
 
+        def _attach_conn(conn: QLocalSocket) -> None:
+            buf = bytearray()
+            handled = False
+            max_ipc_bytes = 64 * 1024
+
+            def _try_dispatch() -> None:
+                nonlocal handled
+                if handled:
+                    return
+                if conn.bytesAvailable() > 0:
+                    buf.extend(bytes(conn.read(max_ipc_bytes + 1 - len(buf))))
+                    if len(buf) > max_ipc_bytes:
+                        handled = True
+                        conn.disconnectFromServer()
+                        conn.deleteLater()
+                        return
+                if b"\n" not in buf and conn.state() == QLocalSocket.LocalSocketState.ConnectedState:
+                    return
+                raw = bytes(buf).strip()
+                if raw:
+                    handled = True
+                    target = ""
+                    try:
+                        msg = json.loads(raw.decode("utf-8"))
+                        if isinstance(msg, dict):
+                            target = str(msg.get("target", ""))
+                    except Exception:
+                        pass
+                    conn.write(b"OK\n")
+                    conn.flush()
+                    on_activate(target)
+                conn.disconnectFromServer()
+                conn.deleteLater()
+
+            conn.readyRead.connect(_try_dispatch)
+            conn.disconnected.connect(_try_dispatch)
+            _try_dispatch()
+
         def _handle_new() -> None:
             while srv.hasPendingConnections():
                 conn = srv.nextPendingConnection()
-                if conn is None:
-                    continue
-                buf = bytearray()
-                handled = False
-                max_ipc_bytes = 64 * 1024
-
-                def _try_dispatch() -> None:
-                    nonlocal handled
-                    if handled:
-                        return
-                    if conn.bytesAvailable() > 0:
-                        buf.extend(bytes(conn.read(max_ipc_bytes + 1 - len(buf))))
-                        if len(buf) > max_ipc_bytes:
-                            handled = True
-                            conn.disconnectFromServer()
-                            conn.deleteLater()
-                            return
-                    if b"\n" not in buf and conn.state() == QLocalSocket.LocalSocketState.ConnectedState:
-                        return
-                    raw = bytes(buf).strip()
-                    if raw:
-                        handled = True
-                        target = ""
-                        try:
-                            msg = json.loads(raw.decode("utf-8"))
-                            if isinstance(msg, dict):
-                                target = str(msg.get("target", ""))
-                        except Exception:
-                            pass
-                        conn.write(b"OK\n")
-                        conn.flush()
-                        on_activate(target)
-                    conn.disconnectFromServer()
-                    conn.deleteLater()
-
-                conn.readyRead.connect(_try_dispatch)
-                conn.disconnected.connect(_try_dispatch)
-                _try_dispatch()
+                if conn is not None:
+                    _attach_conn(conn)
 
         srv.newConnection.connect(_handle_new)
         self._server = srv

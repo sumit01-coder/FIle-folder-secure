@@ -397,7 +397,7 @@ def render_qr_ascii(text: str) -> str:
         top = padded[r]
         bot = padded[r + 1] if r + 1 < len(padded) else [False] * len(top)
         chars = []
-        for t, b in zip(top, bot):
+        for t, b in zip(top, bot, strict=True):
             if t and b:
                 chars.append("█")
             elif t and not b:

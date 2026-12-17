@@ -708,7 +708,7 @@ class VaultStateStore:
         ts = time.time() if now is None else float(now)
         manifest = self.load_backup_manifest()
         items: list[dict[str, Any]] = []
-        for snap_id, rec in manifest.get("snapshots", {}).items():
+        for _snap_id, rec in manifest.get("snapshots", {}).items():
             if vault_id is not None and rec.get("vault_id") != vault_id:
                 continue
             snap_rec_id = str(

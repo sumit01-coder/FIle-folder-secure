@@ -19,6 +19,7 @@ import cryptography
 
 from .app_lock import AppLockManager
 from .constants import APP_NAME, APP_VERSION, CATALOG_EXT, DEFAULT_UPDATE_MANIFEST_URL
+from .crash_guard import clear_crash_reports, list_crash_reports, sanitize_crash_text
 from .crypto_core import totp_seconds_remaining
 from .dpapi import atomic_write_bytes, dpapi_protect, dpapi_unprotect, utc_now_iso
 from .shortcuts import sync_runtime_to_appdata
@@ -48,7 +49,7 @@ def _sha256_file(path: Path) -> str:
 
 
 def run_diagnostics(engine: VaultEngine) -> dict[str, Any]:
-    """Run 12 secret-free health checks across crypto, DPAPI, ACLs, App Lock, updater, and backups."""
+    """Run 13 secret-free health checks across crypto, DPAPI, ACLs, crashes, App Lock, updater, and backups."""
     checks: list[DiagnosticCheck] = []
 
     # 1. Windows DPAPI Round-Trip
@@ -512,6 +513,46 @@ def run_diagnostics(engine: VaultEngine) -> dict[str, Any]:
             )
         )
 
+    # 13. Local Runtime Crash & Anomaly Log
+    crash_reports = list_crash_reports(engine.store.root)
+    native_faults = [c for c in crash_reports if c.get("context") == "native_fault"]
+    if native_faults:
+        latest_c = native_faults[0]
+        checks.append(
+            DiagnosticCheck(
+                "runtime_crashes",
+                "Runtime Crash & Exception Log",
+                "fail",
+                f"{len(crash_reports)} crash report(s) recorded (fatal native fault present)",
+                f"Latest: {latest_c.get('exception_type', 'Fault')} ({latest_c.get('recorded_utc', 'unknown')}). "
+                "Inspect or export report, then clear resolved logs.",
+                fix_action="clear_crash_reports",
+            )
+        )
+    elif crash_reports:
+        latest_c = crash_reports[0]
+        checks.append(
+            DiagnosticCheck(
+                "runtime_crashes",
+                "Runtime Crash & Exception Log",
+                "warn",
+                f"{len(crash_reports)} sanitized runtime issue(s) recorded locally",
+                f"Latest: {latest_c.get('exception_type', 'Error')} — "
+                f"{sanitize_crash_text(str(latest_c.get('exception_message', '')))[:160]}",
+                fix_action="clear_crash_reports",
+            )
+        )
+    else:
+        checks.append(
+            DiagnosticCheck(
+                "runtime_crashes",
+                "Runtime Crash & Exception Log",
+                "pass",
+                "Zero unhandled runtime crashes or Qt faults recorded",
+                "Automatic local crash watchdog is active (secret-scrubbed, zero cloud telemetry).",
+            )
+        )
+
     summary_counts = {
         "pass": sum(1 for c in checks if c.status == "pass"),
         "warn": sum(1 for c in checks if c.status == "warn"),
@@ -546,6 +587,9 @@ def apply_diagnostic_fix(engine: VaultEngine, fix_action: str) -> str:
                 except OSError:
                     pass
         return f"Removed {cnt} stale partial update .tmp file(s)."
+    if fix_action == "clear_crash_reports":
+        cleared = clear_crash_reports(engine.store.root)
+        return f"Cleared {cleared} local crash/fault report(s)."
     return "No automatic action defined for this check."
 
 
@@ -555,10 +599,7 @@ def export_diagnostic_report(
     """Export sanitized JSON diagnostics (never contains passphrases, seeds, or file catalogs)."""
     payload = dict(report)
     if redact_user:
-        user_home = str(Path.home())
-        serialized = json.dumps(payload, indent=2)
-        serialized = serialized.replace(user_home.replace("\\", "\\\\"), "<USER_HOME>")
-        serialized = serialized.replace(user_home, "<USER_HOME>")
+        serialized = sanitize_crash_text(json.dumps(payload, indent=2))
         atomic_write_bytes(out_path, serialized.encode("utf-8"))
     else:
         atomic_write_bytes(out_path, json.dumps(payload, indent=2).encode("utf-8"))

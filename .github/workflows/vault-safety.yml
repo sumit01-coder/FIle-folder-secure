@@ -27,8 +27,20 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Install runtime & test dependencies
-        run: python -m pip install --upgrade pip -r requirements.txt
+      - name: Install runtime & static analysis tools
+        run: python -m pip install --upgrade pip -r requirements.txt ruff pip-audit
+
+      - name: Run ruff static bug check
+        run: python -m ruff check secure_locker tests scripts
+
+      - name: Run pip-audit dependency vulnerability scan
+        run: python -m pip_audit -r requirements.txt
+
+      - name: Secret & high-entropy leak scan (gitleaks)
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_CONFIG: .gitleaks.toml
 
       - name: Run full security, retention, diagnostics & GUI tests
         run: python -B -m unittest discover -s tests -p "test_*.py" -v

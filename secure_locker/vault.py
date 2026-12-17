@@ -869,15 +869,27 @@ class VaultEngine:
                         return "recovered", str(rec_info.get("recovered_utc", "")), restored_to
                 return "still_deleted", "", ""
 
-            def _add_entry(entry: dict[str, Any], snap_rec: dict[str, Any], reason: str) -> None:
+            def _add_entry(
+                entry: dict[str, Any],
+                snap_rec: dict[str, Any],
+                reason: str,
+                *,
+                _seen: set[str] = seen_rel,
+                _mode: str = mode,
+                _t_path: Path | None = t_path,
+                _vid: str = vid,
+                _rec_key: str = rec_key,
+                _label: str = label,
+                _target_str: str = target_str,
+            ) -> None:
                 rel = str(entry.get("rel_path", "")).replace("\\", "/").strip("/")
-                if not rel or rel in seen_rel:
+                if not rel or rel in _seen:
                     return
-                seen_rel.add(rel)
-                if mode == "file" and t_path is not None:
-                    orig = str(t_path)
-                elif t_path is not None:
-                    orig = str(t_path / rel)
+                _seen.add(rel)
+                if _mode == "file" and _t_path is not None:
+                    orig = str(_t_path)
+                elif _t_path is not None:
+                    orig = str(_t_path / rel)
                 else:
                     orig = rel
 
@@ -891,14 +903,14 @@ class VaultEngine:
                 )
                 deleted_items.append(
                     {
-                        "vault_id": vid,
-                        "record_id": rec_key,
-                        "label": label,
-                        "mode": mode,
+                        "vault_id": _vid,
+                        "record_id": _rec_key,
+                        "label": _label,
+                        "mode": _mode,
                         "snapshot_id": snap_rec["snapshot_id"],
                         "rel_path": rel,
                         "original_path": orig,
-                        "target_path": target_str,
+                        "target_path": _target_str,
                         "is_dir": bool(entry.get("is_dir", False)),
                         "size_bytes": int(entry.get("size_bytes", 0)),
                         "mtime_utc": str(entry.get("mtime_utc", "")),

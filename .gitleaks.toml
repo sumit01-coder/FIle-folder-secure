@@ -1,0 +1,21 @@
+title = "SecureLocker Secret & Key Leak Policy"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "otpauth-base32-secret"
+description = "Detect real high-entropy Base32 TOTP seeds committed in otpauth URIs or source literals."
+regex = '''(?i)secret=([A-Z2-7]{16,64})'''
+entropy = 3.2
+
+[allowlist]
+description = "Allow repeated zero-entropy test placeholders and secret-redaction regex definitions."
+paths = [
+  '''^secure_locker/crash_guard\.py$''',
+]
+regexes = [
+  '''A{16,}''',
+  '''0{12,}''',
+  '''REDACTED''',
+]
