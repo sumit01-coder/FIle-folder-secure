@@ -189,12 +189,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_rot.add_argument("--pin", default=None, help="Application Lock PIN if enabled.")
     p_rot.add_argument("--passphrase-stdin", action="store_true", help="Read passphrase from stdin.")
 
+    sub.add_parser(
+        "mcp",
+        help="Start local zero-secret stdio MCP server for AI assistants (read-only diagnostics & hygiene).",
+    )
+
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command == "mcp":
+        from .mcp_server import SecureLockerMcpServer
+
+        return SecureLockerMcpServer(state_root=args.state_dir).serve_stdio()
     install_crash_handlers(args.state_dir, enable_qt=False, enable_faulthandler=False)
     engine = VaultEngine(state_root=args.state_dir)
 

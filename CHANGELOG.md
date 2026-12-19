@@ -1,5 +1,10 @@
 # SecureLocker Changelog
 
+## v1.0.14
+- **New:** Local zero-dependency **MCP (`stdio`) server** (`secure-locker-mcp` / `python -B -m secure_locker.cli mcp`) exposing 9 strictly non-secret tools for AI-assisted diagnostics, vault/backup status, header inspection, crash review, safe cleanup fixes, and GitHub Issue Markdown drafting.
+- **New:** One-click **Copy MCP Config** button inside **Settings** plus documentation in [docs/mcp.md](https://github.com/sumit01-coder/FIle-folder-secure/blob/main/docs/mcp.md).
+- **Security:** Hard zero-secret boundary — no `lock`, `unlock`, `recover`, `rotate-recovery-key`, `purge`, or `disable-pin` tools are exposed; every output is recursively scrubbed and deleted-file paths stay hidden by default (`include_paths=false`).
+
 ## v1.0.13
 - **New:** Verified **Rotate / Re-Issue Recovery Key (`SLK-REC-...`)** inside **Recovery** and CLI `rotate-recovery-key`, gated behind **Windows DPAPI + Master Passphrase + non-replayed 6-digit 2FA OTP + App Lock PIN**.
 - **Security:** Streams `.vlslock` chunks in RAM (`rewrap_container_recovery_wrap`) with fresh nonces and updated header-hash AAD across active containers, 15-day shadow backups, and secondary mirrors so any lost previous recovery key stops working permanently with zero plaintext ever written to disk.

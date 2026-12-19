@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "secure-locker"
-version = "1.0.13"
+version = "1.0.14"
 description = "Standalone File & Folder Locker with Scrypt + HKDF-SHA256 + AES-256-GCM, Windows DPAPI, and RFC 6238 TOTP 2FA"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -23,6 +23,7 @@ build = [
 [project.scripts]
 secure-locker = "secure_locker.cli:main"
 secure-locker-gui = "secure_locker.gui:main"
+secure-locker-mcp = "secure_locker.mcp_server:main"
 
 [tool.setuptools.packages.find]
 include = ["secure_locker*"]

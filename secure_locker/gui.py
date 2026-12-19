@@ -2073,10 +2073,15 @@ class SecureLockerWindow(QMainWindow):
         b4 = QPushButton("Run Troubleshooter")
         b4.setObjectName("SecondaryBtn")
         b4.clicked.connect(self._open_troubleshooter_dialog)
+        b5 = QPushButton("Copy MCP Config")
+        b5.setObjectName("SecondaryBtn")
+        b5.setToolTip("Copy local zero-secret stdio MCP server JSON for Antigravity, Claude Desktop, or Cursor")
+        b5.clicked.connect(self._on_copy_mcp_config)
         row.addWidget(b1)
         row.addWidget(b2)
         row.addWidget(b3)
         row.addWidget(b4)
+        row.addWidget(b5)
         row.addStretch(1)
         lay.addLayout(row)
         lay.addStretch(1)
@@ -4832,6 +4837,20 @@ class SecureLockerWindow(QMainWindow):
             lambda: run_diagnostics(self.engine),
             _done,
             "Auditing 15-day encrypted backup SHA-256 digests...",
+        )
+
+    def _on_copy_mcp_config(self) -> None:
+        import json
+
+        from .mcp_server import build_mcp_client_config
+
+        cfg_json = json.dumps(build_mcp_client_config(), indent=2)
+        QApplication.clipboard().setText(cfg_json)
+        self._set_footer("Copied local zero-secret MCP config JSON to clipboard.")
+        self._push_notification(
+            "MCP Config Copied",
+            "Paste into Antigravity, Claude Desktop, or Cursor MCP settings (local stdio, zero secrets).",
+            level="info",
         )
 
     def _export_diagnostics_action(self, report: dict[str, Any] | None = None) -> None:
