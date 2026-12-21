@@ -34,9 +34,14 @@ python -B -m secure_locker.cli git-protect unlock "D:\MyProject"
 
 After unlocking, `.git/` and `.gitignore` remain intact. The installed `pre-commit` and `pre-push` hooks automatically **block** accidentally committing or pushing any plaintext file before you run `git-protect lock` again.
 
-## Desktop GUI
+## Desktop GUI (No CLI Required)
 
-Open **Tools → Protect GitHub Repo...** to pick a Git folder, inspect live safety badges, install guardrails, and copy the history-cleanup checklist.
+Open **Tools → Protect GitHub Repo (Encrypted Mode)...** to run the full workflow visually:
+1. Pick your local Git folder (**Browse...**) and select your **Vault Identity**.
+2. Click **Install Guardrails** to write the default-deny `.gitignore` and leak-guard hooks.
+3. Enter your **Master Passphrase** and click **Lock Repo** to create `vault.vlslock` and `LOCKED_README.txt`.
+4. Click **Commit Vault** (safely untrack plaintext files and commit only encrypted artifacts), then **Push to GitHub**.
+5. To work locally again, enter your **Master Passphrase + 6-digit 2FA Code** and click **Unlock Repo**.
 
 ## Important Notes
 

@@ -1,5 +1,8 @@
 # SecureLocker Changelog
 
+## v1.0.17
+- **Improved:** Full **no-CLI GUI workflow** inside **Tools → Protect GitHub Repo (Encrypted Mode)...** — added **Vault Identity**, masked **Master Passphrase**, **6-digit 2FA Code**, background **Lock Repo** (creates `vault.vlslock` + `LOCKED_README.txt`), **Unlock Repo**, **Commit Vault** (with optional `git rm --cached` for tracked plaintext), and safety-gated **Push to GitHub**.
+
 ## v1.0.16
 - **Improved:** Added an inline timestamped status label and explicit next-step guidance inside **Tools → Protect GitHub Repo (Encrypted Mode)...** so **Audit Repo**, **Install Guardrails**, and **Copy CLI Commands** give immediate visible feedback inside the dialog instead of only updating the main window footer.
 

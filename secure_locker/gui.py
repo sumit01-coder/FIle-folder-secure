@@ -4860,19 +4860,29 @@ class SecureLockerWindow(QMainWindow):
     def _open_git_protect_dialog(self) -> None:
         if self._app_locked:
             return
-        from .git_protect import audit_git_repo, install_git_guard_hooks
+        import subprocess
+        from PySide6.QtWidgets import QFormLayout
+        from .constants import LOCKED_README_NAME
+        from .exceptions import ValidationError
+        from .git_protect import (
+            audit_git_repo,
+            install_git_guard_hooks,
+            seal_repo_for_git_push,
+            unlock_repo_from_git,
+        )
 
         dlg = QDialog(self)
         dlg.setWindowTitle(f"{APP_NAME} — Protect GitHub Repo (Encrypted Mode)")
         dlg.setWindowIcon(render_app_icon("brand_shield"))
-        dlg.resize(620, 420)
+        dlg.resize(700, 560)
         lay = QVBoxLayout(dlg)
         lay.setSpacing(10)
 
         intro = QLabel(
             "GitHub cannot disable git clone on public repos. Encrypted Repo Mode installs a "
-            "default-deny .gitignore + pre-commit/pre-push hooks and keeps only vault.vlslock in Git "
-            "(preserving .git/ locally) so clones cannot read your files."
+            "default-deny .gitignore + pre-commit/pre-push hooks, encrypts your files into "
+            "vault.vlslock (preserving .git/ locally), and lets you lock, unlock, commit, and "
+            "push directly from this window."
         )
         intro.setObjectName("MutedLabel")
         intro.setWordWrap(True)
@@ -4887,6 +4897,36 @@ class SecureLockerWindow(QMainWindow):
         p_row.addWidget(b_pick)
         lay.addLayout(p_row)
 
+        auth_form = QFormLayout()
+        auth_form.setSpacing(8)
+        vault_combo = QComboBox()
+        vault_entries = self.engine.list_vaults()
+        current_vid = self._selected_vault_id()
+        selected_idx = 0
+        for i, entry in enumerate(vault_entries):
+            vid = str(entry.get("vault_id", ""))
+            label = str(entry.get("label") or entry.get("name") or vid)
+            display = f"{label} ({vid[:8]})" if vid else label
+            vault_combo.addItem(display, vid)
+            if current_vid and vid == current_vid:
+                selected_idx = i
+        if vault_entries:
+            vault_combo.setCurrentIndex(selected_idx)
+        else:
+            vault_combo.addItem("No paired vault — use Pair 2FA first", "")
+        auth_form.addRow("Vault Identity:", vault_combo)
+
+        pw_edit = QLineEdit()
+        pw_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        pw_edit.setPlaceholderText("Master passphrase (min 12 chars) — required for Lock / Unlock")
+        auth_form.addRow("Passphrase:", pw_edit)
+
+        otp_edit = QLineEdit()
+        otp_edit.setPlaceholderText("6-digit Authenticator code — required for Unlock")
+        otp_edit.setMaxLength(6)
+        auth_form.addRow("2FA Code:", otp_edit)
+        lay.addLayout(auth_form)
+
         report_box = QTextEdit()
         report_box.setReadOnly(True)
         report_box.setPlaceholderText("Select a Git repository and click Audit Repo.")
@@ -4897,8 +4937,22 @@ class SecureLockerWindow(QMainWindow):
         status_lbl.setWordWrap(True)
         lay.addWidget(status_lbl)
 
+        dlg_state: dict[str, Any] = {"thread": None, "worker": None, "busy": False}
+        action_buttons: list[QPushButton] = []
+
         def _stamp() -> str:
             return datetime.now().strftime("%H:%M:%S")
+
+        def _set_busy(busy: bool, msg: str = "") -> None:
+            dlg_state["busy"] = busy
+            for btn in action_buttons:
+                btn.setEnabled(not busy)
+            repo_edit.setEnabled(not busy)
+            vault_combo.setEnabled(not busy)
+            pw_edit.setEnabled(not busy)
+            otp_edit.setEnabled(not busy)
+            if msg:
+                status_lbl.setText(f"[{_stamp()}] {msg}")
 
         def _render_audit(res: dict[str, Any]) -> None:
             lines = [
@@ -4912,14 +4966,61 @@ class SecureLockerWindow(QMainWindow):
                 f"Safe for public push   : {'YES' if res['safe_for_public_push'] else 'NO'}",
             ]
             if res["tracked_plaintext"]:
-                lines.append("\nCurrently tracked plaintext (remove before push):")
+                lines.append("\nCurrently tracked plaintext (will be unstaged by Commit Vault):")
                 lines.extend(f"  - {f}" for f in res["tracked_plaintext"][:15])
             if res["historical_plaintext"]:
-                lines.append("\nPreviously committed plaintext in Git history (rewrite history before public push):")
+                lines.append("\nPreviously committed plaintext in Git history (clean history before public push):")
                 lines.extend(f"  - {f}" for f in res["historical_plaintext"][:15])
-            if not res["container_exists"] or res["tracked_plaintext"] or res["historical_plaintext"]:
-                lines.append("\nNext step: click 'Copy CLI Commands' to lock this repo into vault.vlslock and clean tracked plaintext.")
+            if not res["container_exists"]:
+                lines.append("\nNext step: enter Master Passphrase above and click 'Lock Repo' to create vault.vlslock.")
+            elif res["tracked_plaintext"]:
+                lines.append("\nNext step: click 'Commit Vault' to remove tracked plaintext from Git index and commit vault.vlslock.")
+            elif res["historical_plaintext"]:
+                lines.append("\nNext step: rewrite Git history (or click 'Copy CLI Commands' for a clean orphan commit) before pushing publicly.")
+            elif res["safe_for_public_push"]:
+                lines.append("\nReady! Click 'Push to GitHub' whenever you want to upload the encrypted vault.")
             report_box.setPlainText("\n".join(lines))
+
+        def _run_git_cmd(repo_dir: str, args: list[str]) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                ["git", *args],
+                cwd=repo_dir,
+                capture_output=True,
+                text=True,
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+
+        def _run_dlg_bg(fn: Callable[[], Any], on_ok: Callable[[Any], None], busy_msg: str) -> None:
+            if dlg_state["busy"]:
+                return
+            _set_busy(True, busy_msg)
+            thread = QThread(dlg)
+            worker = _Worker(fn)
+            worker.moveToThread(thread)
+            thread.started.connect(worker.run)
+
+            def _done(res: Any) -> None:
+                thread.quit()
+                thread.wait(3000)
+                dlg_state["thread"] = None
+                dlg_state["worker"] = None
+                _set_busy(False)
+                on_ok(res)
+
+            def _fail(err_msg: str) -> None:
+                thread.quit()
+                thread.wait(3000)
+                dlg_state["thread"] = None
+                dlg_state["worker"] = None
+                _set_busy(False, f"Error: {err_msg}")
+                QMessageBox.warning(dlg, APP_NAME, err_msg)
+
+            worker.finished.connect(_done, Qt.ConnectionType.QueuedConnection)
+            worker.failed.connect(_fail, Qt.ConnectionType.QueuedConnection)
+            dlg_state["thread"] = thread
+            dlg_state["worker"] = worker
+            thread.start()
 
         def _pick_repo() -> None:
             folder = QFileDialog.getExistingDirectory(dlg, "Select Local Git Repository")
@@ -4956,6 +5057,177 @@ class SecureLockerWindow(QMainWindow):
                 status_lbl.setText(f"[{_stamp()}] Install failed: {exc}")
                 QMessageBox.warning(dlg, APP_NAME, str(exc))
 
+        def _do_lock_repo() -> None:
+            raw = repo_edit.text().strip()
+            vid = str(vault_combo.currentData() or "").strip() or None
+            pw = pw_edit.text()
+            if not raw:
+                status_lbl.setText("Select a Git repository folder first.")
+                return
+            if not vid:
+                QMessageBox.information(
+                    dlg,
+                    APP_NAME,
+                    "No paired vault selected. Open 'Pair 2FA' from the sidebar first, then return here.",
+                )
+                return
+            if len(pw) < MIN_PASSPHRASE_LEN:
+                QMessageBox.warning(
+                    dlg,
+                    APP_NAME,
+                    f"Enter your Master Passphrase (at least {MIN_PASSPHRASE_LEN} characters).",
+                )
+                return
+            reply = QMessageBox.question(
+                dlg,
+                f"{APP_NAME} — Lock Git Repository",
+                f"Encrypt working files in:\n{raw}\n\n"
+                "into vault.vlslock (keeping .git/, .gitignore, and LOCKED_README.txt outside)?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+
+            def _work() -> dict[str, Any]:
+                return seal_repo_for_git_push(
+                    self.engine,
+                    raw,
+                    passphrase=pw,
+                    vault_id=vid,
+                )
+
+            def _on_ok(res: dict[str, Any]) -> None:
+                pw_edit.clear()
+                _render_audit(res["git_audit"])
+                self._refresh_vaults()
+                msg = f"Repository locked into vault.vlslock ({res.get('entry_count', 0)} file(s))."
+                status_lbl.setText(f"[{_stamp()}] {msg}")
+                self._set_footer(msg)
+
+            _run_dlg_bg(_work, _on_ok, "Encrypting repository into vault.vlslock...")
+
+        def _do_unlock_repo() -> None:
+            raw = repo_edit.text().strip()
+            pw = pw_edit.text()
+            otp = otp_edit.text().strip()
+            if not raw:
+                status_lbl.setText("Select a Git repository folder first.")
+                return
+            if not pw or len(otp) != 6 or not otp.isdigit():
+                QMessageBox.warning(
+                    dlg,
+                    APP_NAME,
+                    "Enter both your Master Passphrase and a valid 6-digit Authenticator code to unlock.",
+                )
+                return
+
+            def _work() -> dict[str, Any]:
+                return unlock_repo_from_git(
+                    self.engine,
+                    raw,
+                    passphrase=pw,
+                    otp_code=otp,
+                    keep_vault=True,
+                )
+
+            def _on_ok(res: dict[str, Any]) -> None:
+                pw_edit.clear()
+                otp_edit.clear()
+                _render_audit(res["git_audit"])
+                self._refresh_vaults()
+                msg = "Repository unlocked locally (.git/ and hooks preserved)."
+                status_lbl.setText(f"[{_stamp()}] {msg}")
+                self._set_footer(msg)
+
+            _run_dlg_bg(_work, _on_ok, "Decrypting vault.vlslock...")
+
+        def _do_commit_vault() -> None:
+            raw = repo_edit.text().strip()
+            if not raw:
+                status_lbl.setText("Select a Git repository folder first.")
+                return
+            try:
+                res = audit_git_repo(raw)
+                if not res["container_exists"]:
+                    QMessageBox.warning(
+                        dlg,
+                        APP_NAME,
+                        "vault.vlslock does not exist yet. Click 'Lock Repo' first.",
+                    )
+                    return
+                if res["tracked_plaintext"]:
+                    rm_reply = QMessageBox.question(
+                        dlg,
+                        f"{APP_NAME} — Untrack Plaintext Files",
+                        "These plaintext files are still tracked by Git:\n"
+                        + "\n".join(f"  - {f}" for f in res["tracked_plaintext"][:10])
+                        + "\n\nRemove them from Git tracking (keeps files inside vault.vlslock) and commit?",
+                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                        QMessageBox.StandardButton.Yes,
+                    )
+                    if rm_reply != QMessageBox.StandardButton.Yes:
+                        return
+                    for rel in res["tracked_plaintext"]:
+                        _run_git_cmd(raw, ["rm", "--cached", "--ignore-unmatch", rel])
+
+                stage_files = [".gitignore", LOCKED_README_NAME, f"vault{CONTAINER_EXT}"]
+                existing_stage = [f for f in stage_files if (Path(raw) / f).is_file()]
+                add_res = _run_git_cmd(raw, ["add", "--", *existing_stage])
+                if add_res.returncode != 0:
+                    raise ValidationError((add_res.stderr or add_res.stdout or "git add failed").strip())
+
+                commit_res = _run_git_cmd(raw, ["commit", "-m", "chore: update encrypted vault"])
+                out = (commit_res.stdout or commit_res.stderr or "").strip()
+                if commit_res.returncode != 0 and "nothing to commit" not in out.lower():
+                    raise ValidationError(out or "git commit failed")
+
+                updated = audit_git_repo(raw)
+                _render_audit(updated)
+                msg = "Nothing new to commit." if "nothing to commit" in out.lower() else "Committed encrypted vault locally."
+                status_lbl.setText(f"[{_stamp()}] {msg}")
+                self._set_footer(msg)
+            except Exception as exc:
+                status_lbl.setText(f"[{_stamp()}] Commit failed: {exc}")
+                QMessageBox.warning(dlg, APP_NAME, str(exc))
+
+        def _do_push_repo() -> None:
+            raw = repo_edit.text().strip()
+            if not raw:
+                status_lbl.setText("Select a Git repository folder first.")
+                return
+            try:
+                res = audit_git_repo(raw)
+                if not res["safe_for_public_push"]:
+                    QMessageBox.warning(
+                        dlg,
+                        APP_NAME,
+                        "Push blocked by SecureLocker safety check.\n\n"
+                        "Ensure guardrails are installed, tracked plaintext is 0, and Git history has 0 leaked plaintext files.",
+                    )
+                    _render_audit(res)
+                    return
+                br_res = _run_git_cmd(raw, ["rev-parse", "--abbrev-ref", "HEAD"])
+                branch = (br_res.stdout or "").strip() or "main"
+
+                def _work() -> subprocess.CompletedProcess[str]:
+                    return _run_git_cmd(raw, ["push", "-u", "origin", branch])
+
+                def _on_ok(push_res: subprocess.CompletedProcess[str]) -> None:
+                    if push_res.returncode != 0:
+                        err = (push_res.stderr or push_res.stdout or "git push failed").strip()
+                        status_lbl.setText(f"[{_stamp()}] Push failed: {err}")
+                        QMessageBox.warning(dlg, APP_NAME, err)
+                        return
+                    msg = f"Pushed encrypted vault to origin/{branch}."
+                    status_lbl.setText(f"[{_stamp()}] {msg}")
+                    self._set_footer(msg)
+
+                _run_dlg_bg(_work, _on_ok, f"Pushing encrypted vault to origin/{branch}...")
+            except Exception as exc:
+                status_lbl.setText(f"[{_stamp()}] Push failed: {exc}")
+                QMessageBox.warning(dlg, APP_NAME, str(exc))
+
         def _copy_cli_guide() -> None:
             raw = repo_edit.text().strip() or r"D:\MyRepo"
             snippet = (
@@ -4971,25 +5243,47 @@ class SecureLockerWindow(QMainWindow):
 
         b_pick.clicked.connect(_pick_repo)
 
-        btns = QHBoxLayout()
+        row1 = QHBoxLayout()
         b_aud = QPushButton("Audit Repo")
         b_aud.setObjectName("SecondaryBtn")
         b_aud.clicked.connect(_do_audit)
         b_inst = QPushButton("Install Guardrails")
-        b_inst.setObjectName("PrimaryBtn")
+        b_inst.setObjectName("SecondaryBtn")
         b_inst.clicked.connect(_do_install)
-        b_cmd = QPushButton("Copy CLI Commands")
+        b_lock = QPushButton("Lock Repo")
+        b_lock.setObjectName("PrimaryBtn")
+        b_lock.clicked.connect(_do_lock_repo)
+        b_unlock = QPushButton("Unlock Repo")
+        b_unlock.setObjectName("SecondaryBtn")
+        b_unlock.clicked.connect(_do_unlock_repo)
+        row1.addWidget(b_aud)
+        row1.addWidget(b_inst)
+        row1.addWidget(b_lock)
+        row1.addWidget(b_unlock)
+        row1.addStretch(1)
+        lay.addLayout(row1)
+
+        row2 = QHBoxLayout()
+        b_commit = QPushButton("Commit Vault")
+        b_commit.setObjectName("SecondaryBtn")
+        b_commit.clicked.connect(_do_commit_vault)
+        b_push = QPushButton("Push to GitHub")
+        b_push.setObjectName("PrimaryBtn")
+        b_push.clicked.connect(_do_push_repo)
+        b_cmd = QPushButton("Copy CLI")
         b_cmd.setObjectName("SecondaryBtn")
         b_cmd.clicked.connect(_copy_cli_guide)
         b_cls = QPushButton("Close")
         b_cls.setObjectName("SecondaryBtn")
         b_cls.clicked.connect(dlg.accept)
-        btns.addWidget(b_aud)
-        btns.addWidget(b_inst)
-        btns.addWidget(b_cmd)
-        btns.addStretch(1)
-        btns.addWidget(b_cls)
-        lay.addLayout(btns)
+        row2.addWidget(b_commit)
+        row2.addWidget(b_push)
+        row2.addWidget(b_cmd)
+        row2.addStretch(1)
+        row2.addWidget(b_cls)
+        lay.addLayout(row2)
+
+        action_buttons.extend([b_pick, b_aud, b_inst, b_lock, b_unlock, b_commit, b_push, b_cmd, b_cls])
         if repo_edit.text().strip():
             _do_audit()
         dlg.exec()
