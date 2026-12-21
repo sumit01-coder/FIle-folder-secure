@@ -1,5 +1,11 @@
 # SecureLocker Changelog
 
+## v1.0.15
+- **New:** **Encrypted Repo Mode (`git-protect`)** (`init`, `audit`, `lock`, `unlock`) so public GitHub repositories can be cloned safely without exposing plaintext source code, secrets, or assets — keeping only `.git`, `.gitignore`, `README.md`, `LICENSE`, `*.vlslock`, and `LOCKED_README.txt` visible in the working tree.
+- **New:** Allowlist `.gitignore` generator (`generate_repo_gitignore`), LF-normalized executable `.git/hooks/pre-commit` & `.git/hooks/pre-push` leak-guard hooks blocking staged plaintext files, and prior-history plaintext leak auditing (`audit_git_repo`).
+- **New:** Desktop GUI **Tools → Protect GitHub Repo (Encrypted Mode)...** dialog with live repo audit badges, one-click **Install Guardrails**, **Copy CLI Commands**, and guide in [docs/github-repo-protection.md](https://github.com/sumit01-coder/FIle-folder-secure/blob/main/docs/github-repo-protection.md).
+- **Verified:** Added end-to-end `git init` → seal → commit → `git clone` attack simulation, unlock SHA-256 parity, `pre-commit` `git add -f` blocking, and history leak detection tests (`59 / 59` tests passing).
+
 ## v1.0.14
 - **New:** Local zero-dependency **MCP (`stdio`) server** (`secure-locker-mcp` / `python -B -m secure_locker.cli mcp`) exposing 9 strictly non-secret tools for AI-assisted diagnostics, vault/backup status, header inspection, crash review, safe cleanup fixes, and GitHub Issue Markdown drafting.
 - **New:** One-click **Copy MCP Config** button inside **Settings** plus documentation in [docs/mcp.md](https://github.com/sumit01-coder/FIle-folder-secure/blob/main/docs/mcp.md).

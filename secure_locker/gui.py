@@ -2442,6 +2442,10 @@ class SecureLockerWindow(QMainWindow):
         act_audit.triggered.connect(self._audit_backups_action)
         m_tools.addAction(act_audit)
 
+        act_gp = QAction("Protect GitHub Repo (Encrypted Mode)...", self)
+        act_gp.triggered.connect(self._open_git_protect_dialog)
+        m_tools.addAction(act_gp)
+
         m_tools.addSeparator()
 
         act_pin = QAction("Pin Desktop Shortcut", self)
@@ -4852,6 +4856,123 @@ class SecureLockerWindow(QMainWindow):
             "Paste into Antigravity, Claude Desktop, or Cursor MCP settings (local stdio, zero secrets).",
             level="info",
         )
+
+    def _open_git_protect_dialog(self) -> None:
+        if self._app_locked:
+            return
+        from .git_protect import audit_git_repo, install_git_guard_hooks
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"{APP_NAME} — Protect GitHub Repo (Encrypted Mode)")
+        dlg.setWindowIcon(render_app_icon("brand_shield"))
+        dlg.resize(620, 420)
+        lay = QVBoxLayout(dlg)
+        lay.setSpacing(10)
+
+        intro = QLabel(
+            "GitHub cannot disable git clone on public repos. Encrypted Repo Mode installs a "
+            "default-deny .gitignore + pre-commit/pre-push hooks and keeps only vault.vlslock in Git "
+            "(preserving .git/ locally) so clones cannot read your files."
+        )
+        intro.setObjectName("MutedLabel")
+        intro.setWordWrap(True)
+        lay.addWidget(intro)
+
+        p_row = QHBoxLayout()
+        repo_edit = QLineEdit(self._target_path or "")
+        repo_edit.setPlaceholderText("Select local Git repository folder...")
+        b_pick = QPushButton("Browse...")
+        b_pick.setObjectName("SecondaryBtn")
+        p_row.addWidget(repo_edit, 1)
+        p_row.addWidget(b_pick)
+        lay.addLayout(p_row)
+
+        report_box = QTextEdit()
+        report_box.setReadOnly(True)
+        report_box.setPlaceholderText("Select a Git repository and click Audit Repo.")
+        lay.addWidget(report_box, 1)
+
+        def _render_audit(res: dict[str, Any]) -> None:
+            lines = [
+                f"Repository: {res['repo_path']}",
+                f"Allowlist .gitignore   : {'PASS' if res['gitignore_ok'] else 'MISSING'}",
+                f"pre-commit hook guard  : {'PASS' if res['pre_commit_installed'] else 'MISSING'}",
+                f"pre-push hook guard    : {'PASS' if res['pre_push_installed'] else 'MISSING'}",
+                f"vault.vlslock present  : {'YES' if res['container_exists'] else 'NO'}",
+                f"Tracked plaintext files: {len(res['tracked_plaintext'])}",
+                f"History leak files     : {len(res['historical_plaintext'])}",
+                f"Safe for public push   : {'YES' if res['safe_for_public_push'] else 'NO'}",
+            ]
+            if res["tracked_plaintext"]:
+                lines.append("\nCurrently tracked plaintext (remove before push):")
+                lines.extend(f"  - {f}" for f in res["tracked_plaintext"][:15])
+            if res["historical_plaintext"]:
+                lines.append("\nPreviously committed plaintext in Git history (rewrite history before public push):")
+                lines.extend(f"  - {f}" for f in res["historical_plaintext"][:15])
+            report_box.setPlainText("\n".join(lines))
+
+        def _pick_repo() -> None:
+            folder = QFileDialog.getExistingDirectory(dlg, "Select Local Git Repository")
+            if folder:
+                repo_edit.setText(folder)
+                _do_audit()
+
+        def _do_audit() -> None:
+            raw = repo_edit.text().strip()
+            if not raw:
+                return
+            try:
+                _render_audit(audit_git_repo(raw))
+            except Exception as exc:
+                report_box.setPlainText(f"[ERROR] {exc}")
+
+        def _do_install() -> None:
+            raw = repo_edit.text().strip()
+            if not raw:
+                return
+            try:
+                res = install_git_guard_hooks(raw, overwrite_gitignore=True)
+                _render_audit(res)
+                self._set_footer(f"Installed Git leak-guard hooks & .gitignore in {raw}.")
+            except Exception as exc:
+                QMessageBox.warning(dlg, APP_NAME, str(exc))
+
+        def _copy_cli_guide() -> None:
+            raw = repo_edit.text().strip() or r"D:\MyRepo"
+            snippet = (
+                f'python -B -m secure_locker.cli git-protect init "{raw}"\n'
+                f'python -B -m secure_locker.cli git-protect lock "{raw}"\n'
+                f'git -C "{raw}" add .gitignore LOCKED_README.txt vault.vlslock\n'
+                f'git -C "{raw}" commit -m "chore: update encrypted vault"\n'
+                f'git -C "{raw}" push origin main'
+            )
+            QApplication.clipboard().setText(snippet)
+            self._set_footer("Copied git-protect CLI commands to clipboard.")
+
+        b_pick.clicked.connect(_pick_repo)
+
+        btns = QHBoxLayout()
+        b_aud = QPushButton("Audit Repo")
+        b_aud.setObjectName("SecondaryBtn")
+        b_aud.clicked.connect(_do_audit)
+        b_inst = QPushButton("Install Guardrails")
+        b_inst.setObjectName("PrimaryBtn")
+        b_inst.clicked.connect(_do_install)
+        b_cmd = QPushButton("Copy CLI Commands")
+        b_cmd.setObjectName("SecondaryBtn")
+        b_cmd.clicked.connect(_copy_cli_guide)
+        b_cls = QPushButton("Close")
+        b_cls.setObjectName("SecondaryBtn")
+        b_cls.clicked.connect(dlg.accept)
+        btns.addWidget(b_aud)
+        btns.addWidget(b_inst)
+        btns.addWidget(b_cmd)
+        btns.addStretch(1)
+        btns.addWidget(b_cls)
+        lay.addLayout(btns)
+        if repo_edit.text().strip():
+            _do_audit()
+        dlg.exec()
 
     def _export_diagnostics_action(self, report: dict[str, Any] | None = None) -> None:
         default_name = f"securelocker-diagnostics-{datetime.now().strftime('%Y%m%d-%H%M%S')}.json"

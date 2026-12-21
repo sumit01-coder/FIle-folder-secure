@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 
 APP_NAME = "SecureLocker"
-APP_VERSION = "1.0.14"
+APP_VERSION = "1.0.15"
 TOTP_ISSUER = "SecureLocker"
 GITHUB_REPO = "sumit01-coder/FIle-folder-secure"
 DEFAULT_UPDATE_MANIFEST_URL = (

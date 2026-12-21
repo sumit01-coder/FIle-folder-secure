@@ -409,11 +409,13 @@ def collect_folder_entries(
     target_dir: Path,
     *,
     skip_paths: set[Path] | None = None,
+    extra_skip_names: set[str] | None = None,
 ) -> tuple[list[tuple[Path, str, bool]], list[Path]]:
     """Collect (abs_path, arcname_posix, is_dir) honoring .lockerignore."""
     root = target_dir.resolve()
     matcher = LockerIgnoreMatcher.from_file(root / LOCKER_IGNORE_NAME)
     skip_resolved = {p.resolve() for p in (skip_paths or set())}
+    skip_names = set(extra_skip_names or set())
 
     entries: list[tuple[Path, str, bool]] = []
     removable_dirs: list[Path] = []
@@ -426,12 +428,14 @@ def collect_folder_entries(
                 continue
             rel_posix = child.relative_to(root).as_posix()
             is_dir = child.is_dir() and not child.is_symlink()
+            if child.parent == root and (
+                child.name in (LOCKED_README_NAME, SHORTCUT_NAME) or child.name in skip_names
+            ):
+                continue
             if child.is_symlink():
                 raise ValidationError(
                     f"Refusing to archive symlink '{rel_posix}' for Tar-Slip / link safety."
                 )
-            if child.parent == root and child.name in (LOCKED_README_NAME, SHORTCUT_NAME):
-                continue
             if matcher.is_ignored(rel_posix, is_dir):
                 continue
             entries.append((child, rel_posix, is_dir))
@@ -454,6 +458,7 @@ def seal_target_to_container(
     keep_plaintext: bool = False,
     record_id: str = "",
     vault_label: str = "",
+    extra_skip_names: set[str] | None = None,
 ) -> dict[str, Any]:
     """Stream-compress, encrypt, self-verify, and optionally purge plaintext for file or folder."""
     target = target_path.resolve()
@@ -480,7 +485,9 @@ def seal_target_to_container(
             folder_entries = [(target, target.name, False)]
         else:
             skip = {container_path.resolve(), eph_tmp.resolve(), out_tmp.resolve()}
-            folder_entries, removable_dirs = collect_folder_entries(target, skip_paths=skip)
+            folder_entries, removable_dirs = collect_folder_entries(
+                target, skip_paths=skip, extra_skip_names=extra_skip_names
+            )
 
         with tarfile.open(
             fileobj=sink, mode="w:gz", compresslevel=GZIP_COMPRESS_LEVEL

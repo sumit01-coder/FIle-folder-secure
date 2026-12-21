@@ -239,6 +239,7 @@ class VaultEngine:
         create_folder_artifacts: bool = True,
         enable_delete_guard: bool | None = None,
         enable_shadow_backup: bool | None = None,
+        extra_skip_names: set[str] | None = None,
         now: float | None = None,
     ) -> dict[str, Any]:
         """Lock a single file or entire folder into a verified VLSVLT01 container."""
@@ -295,6 +296,7 @@ class VaultEngine:
                 keep_plaintext=keep_plaintext,
                 record_id=rec_id,
                 vault_label=target_label,
+                extra_skip_names=extra_skip_names,
             )
             file_catalog = header.pop("_file_catalog", [])
 

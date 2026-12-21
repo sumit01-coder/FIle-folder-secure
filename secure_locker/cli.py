@@ -194,6 +194,26 @@ def build_parser() -> argparse.ArgumentParser:
         help="Start local zero-secret stdio MCP server for AI assistants (read-only diagnostics & hygiene).",
     )
 
+    p_gp = sub.add_parser(
+        "git-protect",
+        help="Zero-plaintext Encrypted Repo Mode: protect public GitHub repos so clones cannot read files.",
+    )
+    gp_sub = p_gp.add_subparsers(dest="gp_action", required=True)
+    p_gp_init = gp_sub.add_parser("init", help="Install allowlist .gitignore and pre-commit/pre-push hooks.")
+    p_gp_init.add_argument("repo", help="Path to local Git repository.")
+    p_gp_audit = gp_sub.add_parser("audit", help="Audit tracked files, hooks, and prior Git history for leaks.")
+    p_gp_audit.add_argument("repo", help="Path to local Git repository.")
+    p_gp_lock = gp_sub.add_parser("lock", help="Seal working tree into vault.vlslock (preserving .git/).")
+    p_gp_lock.add_argument("repo", help="Path to local Git repository.")
+    p_gp_lock.add_argument("--vault-id", default=None, help="Explicit vault_id if multiple exist.")
+    p_gp_lock.add_argument("--keep-plaintext", action="store_true", help="Keep plaintext working files.")
+    p_gp_lock.add_argument("--passphrase-stdin", action="store_true", help="Read passphrase from stdin.")
+    p_gp_unlock = gp_sub.add_parser("unlock", help="Unlock vault.vlslock back into working tree (preserving .git/).")
+    p_gp_unlock.add_argument("repo", help="Path to local Git repository.")
+    p_gp_unlock.add_argument("--otp", default=None, help="6-digit TOTP code.")
+    p_gp_unlock.add_argument("--remove-vault", action="store_true", help="Delete vault.vlslock after unlock.")
+    p_gp_unlock.add_argument("--passphrase-stdin", action="store_true", help="Read passphrase from stdin.")
+
     return parser
 
 
@@ -402,6 +422,46 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  {res['recovery_key']}\n")
             print(json.dumps(res, indent=2))
             return 0
+
+        if args.command == "git-protect":
+            from .git_protect import (
+                audit_git_repo,
+                install_git_guard_hooks,
+                seal_repo_for_git_push,
+                unlock_repo_from_git,
+            )
+
+            if args.gp_action == "init":
+                res = install_git_guard_hooks(args.repo, overwrite_gitignore=True)
+                print(json.dumps(res, indent=2))
+                return 0
+            if args.gp_action == "audit":
+                res = audit_git_repo(args.repo)
+                print(json.dumps(res, indent=2))
+                return 0 if res["safe_for_public_push"] else 1
+            if args.gp_action == "lock":
+                pw = _read_passphrase(confirm=False, from_stdin=args.passphrase_stdin)
+                res = seal_repo_for_git_push(
+                    engine,
+                    args.repo,
+                    passphrase=pw,
+                    vault_id=args.vault_id,
+                    keep_plaintext=args.keep_plaintext,
+                )
+                print(json.dumps(res, indent=2))
+                return 0
+            if args.gp_action == "unlock":
+                pw = _read_passphrase(confirm=False, from_stdin=args.passphrase_stdin)
+                otp = _read_otp(args.otp)
+                res = unlock_repo_from_git(
+                    engine,
+                    args.repo,
+                    passphrase=pw,
+                    otp_code=otp,
+                    keep_vault=not args.remove_vault,
+                )
+                print(json.dumps(res, indent=2))
+                return 0
 
     except VaultError as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)
