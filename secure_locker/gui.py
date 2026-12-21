@@ -81,8 +81,11 @@ from .constants import (
 from .crash_guard import (
     build_github_issue_markdown,
     build_github_issue_url,
+    clear_crash_reports,
     install_crash_handlers,
+    list_crash_reports,
     record_exception,
+    sanitize_crash_text,
     uninstall_crash_handlers,
 )
 from .crypto_core import assess_passphrase_strength, totp_seconds_remaining
@@ -6063,6 +6066,118 @@ class SecureLockerWindow(QMainWindow):
                 dedupe_key=f"startup_health_{fails}_{warns}_{has_crashes}",
                 show_toast=not self.isHidden(),
             )
+            if has_crashes and not self._app_locked and not self.isHidden():
+                self._maybe_prompt_crash_report(report)
+
+    def _maybe_prompt_crash_report(self, report: dict[str, Any] | None = None) -> bool:
+        """Detect any new unreported crash and prompt the user with a pre-filled GitHub Issue."""
+        if getattr(self, "_crash_prompt_open", False):
+            return False
+        cfg = self.engine.store.load_settings()
+        if not bool(cfg.get("auto_prompt_crash_report", True)):
+            return False
+        crashes = list_crash_reports(self.engine.store.root)
+        if not crashes:
+            return False
+        latest = crashes[0]
+        exc_type = str(latest.get("exception_type") or "Crash").strip()
+        exc_msg = sanitize_crash_text(str(latest.get("exception_message") or "Unexpected runtime error."))
+        recorded = str(latest.get("recorded_utc") or "").strip()
+        context = str(latest.get("context") or "runtime").strip()
+        crash_id = f"{recorded}|{exc_type}"
+        if crash_id and str(cfg.get("last_prompted_crash_id") or "") == crash_id:
+            return False
+
+        self._crash_prompt_open = True
+        try:
+            dlg = QDialog(self)
+            dlg.setWindowTitle(f"{APP_NAME} — Crash Detected")
+            dlg.setWindowIcon(render_app_icon("brand_shield"))
+            dlg.resize(640, 440)
+            lay = QVBoxLayout(dlg)
+            lay.setSpacing(10)
+
+            hdr = QLabel(f"A previous crash was detected: {exc_type}")
+            hdr.setStyleSheet("font-size: 14px; font-weight: 700; color: #DC2626;")
+            hdr.setWordWrap(True)
+            lay.addWidget(hdr)
+
+            info = QLabel(
+                f"Reason: {exc_msg}\n"
+                f"Time: {recorded or 'unknown'}   •   Context: {context}\n\n"
+                "All secrets (passphrases, 2FA seeds, recovery keys, and usernames) are automatically "
+                "removed before opening the pre-filled GitHub Issue."
+            )
+            info.setObjectName("MutedLabel")
+            info.setWordWrap(True)
+            lay.addWidget(info)
+
+            tb_box = QTextEdit()
+            tb_box.setReadOnly(True)
+            tb_text = sanitize_crash_text(str(latest.get("traceback") or "")).strip()
+            tb_box.setPlainText(tb_text[-3000:] if tb_text else f"{exc_type}: {exc_msg}")
+            lay.addWidget(tb_box, 1)
+
+            def _mark_seen() -> None:
+                cur = self.engine.store.load_settings()
+                cur["last_prompted_crash_id"] = crash_id
+                self.engine.store.save_settings(cur)
+
+            def _report_gh() -> None:
+                issue_title = f"[Crash] {APP_NAME} v{APP_VERSION}: {exc_type}"
+                url, md = build_github_issue_url(
+                    report or self._latest_health_report,
+                    state_root=self.engine.store.root,
+                    issue_title=issue_title,
+                )
+                QApplication.clipboard().setText(md)
+                QDesktopServices.openUrl(QUrl(url))
+                _mark_seen()
+                self._set_footer("Opened pre-filled GitHub crash report (full scrubbed report copied).")
+                dlg.accept()
+
+            def _copy_only() -> None:
+                md = build_github_issue_markdown(
+                    report or self._latest_health_report,
+                    state_root=self.engine.store.root,
+                )
+                QApplication.clipboard().setText(md)
+                self._set_footer("Copied secret-scrubbed crash report to clipboard.")
+
+            def _clear_and_close() -> None:
+                clear_crash_reports(self.engine.store.root)
+                _mark_seen()
+                self._set_footer("Cleared resolved crash logs.")
+                dlg.accept()
+                self._maybe_run_startup_health_check()
+
+            def _dismiss() -> None:
+                _mark_seen()
+                dlg.reject()
+
+            btns = QHBoxLayout()
+            b_gh = QPushButton("Report on GitHub")
+            b_gh.setObjectName("PrimaryBtn")
+            b_gh.clicked.connect(_report_gh)
+            b_copy = QPushButton("Copy Report")
+            b_copy.setObjectName("SecondaryBtn")
+            b_copy.clicked.connect(_copy_only)
+            b_clr = QPushButton("Clear Logs")
+            b_clr.setObjectName("SecondaryBtn")
+            b_clr.clicked.connect(_clear_and_close)
+            b_dis = QPushButton("Dismiss")
+            b_dis.setObjectName("SecondaryBtn")
+            b_dis.clicked.connect(_dismiss)
+            btns.addWidget(b_gh)
+            btns.addWidget(b_copy)
+            btns.addWidget(b_clr)
+            btns.addStretch(1)
+            btns.addWidget(b_dis)
+            lay.addLayout(btns)
+            dlg.exec()
+            return True
+        finally:
+            self._crash_prompt_open = False
 
     def _maybe_run_startup_health_check(self) -> None:
         if self._app_locked:

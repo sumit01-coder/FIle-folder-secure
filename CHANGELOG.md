@@ -1,5 +1,8 @@
 # SecureLocker Changelog
 
+## v1.0.18
+- **New:** **Automatic Startup Crash Detection & One-Click GitHub Issue Reporting** — detects any new unreported crash on launch, displays the sanitized crash reason and traceback in a **Crash Detected** dialog, and provides **Report on GitHub** (opens pre-filled GitHub Issue + copies full scrubbed Markdown), **Copy Report**, **Clear Logs**, and **Dismiss** (zero embedded tokens, zero silent telemetry).
+
 ## v1.0.17
 - **Improved:** Full **no-CLI GUI workflow** inside **Tools → Protect GitHub Repo (Encrypted Mode)...** — added **Vault Identity**, masked **Master Passphrase**, **6-digit 2FA Code**, background **Lock Repo** (creates `vault.vlslock` + `LOCKED_README.txt`), **Unlock Repo**, **Commit Vault** (with optional `git rm --cached` for tracked plaintext), and safety-gated **Push to GitHub**.
 
