@@ -33,7 +33,7 @@
           </svg>
         </span>
         <span class="brand-name">SecureLocker</span>
-        <span class="version-pill" id="nav-version-badge">v1.0.15</span>
+        <span class="version-pill" id="nav-version-badge">v1.0.16</span>
       </a>
 
       <nav class="site-nav" aria-label="Primary navigation">
@@ -67,7 +67,7 @@
           </p>
 
           <div class="cta-row">
-            <a class="btn btn-primary" id="btn-download-installer" href="https://github.com/sumit01-coder/FIle-folder-secure/releases/download/v1.0.15/SecureLockerSetup-v1.0.15.exe" rel="noopener noreferrer">
+            <a class="btn btn-primary" id="btn-download-installer" href="https://github.com/sumit01-coder/FIle-folder-secure/releases/download/v1.0.16/SecureLockerSetup-v1.0.16.exe" rel="noopener noreferrer">
               <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
                 <polyline points="7 10 12 15 17 10" />
@@ -75,10 +75,10 @@
               </svg>
               <span>Download Installer (Win64)</span>
             </a>
-            <a class="btn btn-secondary" id="btn-download-zip" href="https://github.com/sumit01-coder/FIle-folder-secure/releases/download/v1.0.15/SecureLocker-Portable-v1.0.15-win64.zip" rel="noopener noreferrer">
+            <a class="btn btn-secondary" id="btn-download-zip" href="https://github.com/sumit01-coder/FIle-folder-secure/releases/download/v1.0.16/SecureLocker-Portable-v1.0.16-win64.zip" rel="noopener noreferrer">
               Portable ZIP
             </a>
-            <a class="btn btn-ghost" href="https://github.com/sumit01-coder/FIle-folder-secure/releases/tag/v1.0.15" id="link-release-tag" target="_blank" rel="noopener noreferrer">
+            <a class="btn btn-ghost" href="https://github.com/sumit01-coder/FIle-folder-secure/releases/tag/v1.0.16" id="link-release-tag" target="_blank" rel="noopener noreferrer">
               Release Notes &amp; SHA-256
             </a>
           </div>
@@ -436,7 +436,7 @@ pythonw locker_gui.pyw
 python -B -m unittest discover -s tests -p "test_*.py" -v</code></pre>
 
               <pre id="code-upgrade" hidden><code># Silent In-Place Upgrade Flags (applied automatically by SecureLocker):
-SecureLockerSetup-v1.0.15.exe /SP- /SILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS
+SecureLockerSetup-v1.0.16.exe /SP- /SILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS
 
 # All DPAPI secrets, TOTP state, App PIN, settings, and 15-day backups remain intact under:
 %LOCALAPPDATA%\SecureLocker\</code></pre>
@@ -464,28 +464,27 @@ SecureLockerSetup-v1.0.15.exe /SP- /SILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAP
         <div class="release-grid">
           <div class="release-card highlight-release">
             <div class="rel-top">
-              <span class="rel-tag" id="rel-latest-tag">v1.0.15</span>
+              <span class="rel-tag" id="rel-latest-tag">v1.0.16</span>
               <span class="rel-date" id="rel-latest-date">Latest Windows Release</span>
             </div>
-            <h3>What’s New in <span id="rel-ver-inline">v1.0.15</span></h3>
+            <h3>What’s New in <span id="rel-ver-inline">v1.0.16</span></h3>
             <ul class="changelog-list" id="live-highlights-list">
-              <li><span class="badge new">NEW</span> <strong>Encrypted Repo Mode (<code>git-protect</code>)</strong> seals repo working trees into <code>.vlslock</code> so public GitHub clones reveal zero plaintext files.</li>
-              <li><span class="badge security">SECURITY</span> Allowlist <code>.gitignore</code>, <code>pre-commit</code>/<code>pre-push</code> leak-guard hooks &amp; prior Git history leak auditor.</li>
-              <li><span class="badge fixed">UI &amp; DOCS</span> <strong>Tools → Protect GitHub Repo (Encrypted Mode)...</strong> dialog + guide in <code>docs/github-repo-protection.md</code>.</li>
+              <li><span class="badge fixed">UX</span> Added inline timestamped status feedback &amp; next-step guidance inside <strong>Tools → Protect GitHub Repo (Encrypted Mode)...</strong>.</li>
+              <li><span class="badge new">INCLUDED</span> Built on <strong>Encrypted Repo Mode (<code>git-protect</code>)</strong> with allowlist <code>.gitignore</code>, leak-guard hooks &amp; history auditor.</li>
             </ul>
 
             <div class="artifact-meta" id="live-artifact-meta">
               <div class="meta-box">
                 <span class="meta-k">Windows Installer</span>
-                <span class="meta-v" id="installer-size">SecureLockerSetup-v1.0.15.exe (~25.0 MB)</span>
+                <span class="meta-v" id="installer-size">SecureLockerSetup-v1.0.16.exe (~25.0 MB)</span>
               </div>
               <div class="meta-box">
                 <span class="meta-k">Portable Win64 ZIP</span>
-                <span class="meta-v" id="zip-size">SecureLocker-Portable-v1.0.15-win64.zip (~34.2 MB)</span>
+                <span class="meta-v" id="zip-size">SecureLocker-Portable-v1.0.16-win64.zip (~34.2 MB)</span>
               </div>
               <div class="meta-box full">
                 <span class="meta-k">Verified Installer SHA-256</span>
-                <code class="meta-sha" id="manifest-sha">Published in v1.0.15 update-manifest.json &amp; SHA256SUMS.txt</code>
+                <code class="meta-sha" id="manifest-sha">Published in v1.0.16 update-manifest.json &amp; SHA256SUMS.txt</code>
               </div>
             </div>
 
@@ -497,7 +496,7 @@ SecureLockerSetup-v1.0.15.exe /SP- /SILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAP
               <p id="signing-status-text">
                 New open-source Windows builds show Microsoft SmartScreen (<em>More info → Run anyway</em>) until SignPath Foundation OSS signing and Microsoft reputation finish. Always verify the SHA-256 hash in PowerShell before running:
               </p>
-              <code class="trust-verify-cmd" id="trust-verify-cmd">Get-FileHash .\SecureLockerSetup-v1.0.15.exe -Algorithm SHA256</code>
+              <code class="trust-verify-cmd" id="trust-verify-cmd">Get-FileHash .\SecureLockerSetup-v1.0.16.exe -Algorithm SHA256</code>
             </div>
           </div>
 
@@ -505,16 +504,16 @@ SecureLockerSetup-v1.0.15.exe /SP- /SILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAP
             <h3>Release History</h3>
             <div class="history-stack">
               <div class="history-item">
+                <div class="history-ver">v1.0.15</div>
+                <p><strong>Encrypted Repo Mode (<code>git-protect</code>)</strong> sealing repo working trees into <code>.vlslock</code> with leak-guard hooks &amp; history auditor.</p>
+              </div>
+              <div class="history-item">
                 <div class="history-ver">v1.0.14</div>
                 <p>Local zero-dependency <strong>MCP (<code>stdio</code>) server</strong> exposing 9 non-secret diagnostic tools + one-click Copy MCP Config.</p>
               </div>
               <div class="history-item">
                 <div class="history-ver">v1.0.13</div>
                 <p>Verified <strong>Rotate / Re-Issue Recovery Key</strong> (4-factor gate) revoking lost <code>SLK-REC-...</code> keys across vaults &amp; backups.</p>
-              </div>
-              <div class="history-item">
-                <div class="history-ver">v1.0.12</div>
-                <p>Eliminated false-positive Win32 COM <code>0x8001010d</code> notices while keeping genuine native fault alerts.</p>
               </div>
             </div>
           </div>

@@ -4892,6 +4892,14 @@ class SecureLockerWindow(QMainWindow):
         report_box.setPlaceholderText("Select a Git repository and click Audit Repo.")
         lay.addWidget(report_box, 1)
 
+        status_lbl = QLabel("")
+        status_lbl.setObjectName("MutedLabel")
+        status_lbl.setWordWrap(True)
+        lay.addWidget(status_lbl)
+
+        def _stamp() -> str:
+            return datetime.now().strftime("%H:%M:%S")
+
         def _render_audit(res: dict[str, Any]) -> None:
             lines = [
                 f"Repository: {res['repo_path']}",
@@ -4909,6 +4917,8 @@ class SecureLockerWindow(QMainWindow):
             if res["historical_plaintext"]:
                 lines.append("\nPreviously committed plaintext in Git history (rewrite history before public push):")
                 lines.extend(f"  - {f}" for f in res["historical_plaintext"][:15])
+            if not res["container_exists"] or res["tracked_plaintext"] or res["historical_plaintext"]:
+                lines.append("\nNext step: click 'Copy CLI Commands' to lock this repo into vault.vlslock and clean tracked plaintext.")
             report_box.setPlainText("\n".join(lines))
 
         def _pick_repo() -> None:
@@ -4920,21 +4930,30 @@ class SecureLockerWindow(QMainWindow):
         def _do_audit() -> None:
             raw = repo_edit.text().strip()
             if not raw:
+                status_lbl.setText("Select a Git repository folder first.")
                 return
             try:
-                _render_audit(audit_git_repo(raw))
+                res = audit_git_repo(raw)
+                _render_audit(res)
+                verdict = "Safe for public push" if res["safe_for_public_push"] else "Action needed before push"
+                status_lbl.setText(f"[{_stamp()}] Audit completed — {verdict}.")
             except Exception as exc:
                 report_box.setPlainText(f"[ERROR] {exc}")
+                status_lbl.setText(f"[{_stamp()}] Audit failed: {exc}")
 
         def _do_install() -> None:
             raw = repo_edit.text().strip()
             if not raw:
+                status_lbl.setText("Select a Git repository folder first.")
                 return
             try:
                 res = install_git_guard_hooks(raw, overwrite_gitignore=True)
                 _render_audit(res)
-                self._set_footer(f"Installed Git leak-guard hooks & .gitignore in {raw}.")
+                msg = "Installed allowlist .gitignore + pre-commit/pre-push hooks."
+                status_lbl.setText(f"[{_stamp()}] {msg}")
+                self._set_footer(f"{msg} ({raw})")
             except Exception as exc:
+                status_lbl.setText(f"[{_stamp()}] Install failed: {exc}")
                 QMessageBox.warning(dlg, APP_NAME, str(exc))
 
         def _copy_cli_guide() -> None:
@@ -4947,6 +4966,7 @@ class SecureLockerWindow(QMainWindow):
                 f'git -C "{raw}" push origin main'
             )
             QApplication.clipboard().setText(snippet)
+            status_lbl.setText(f"[{_stamp()}] Copied git-protect CLI commands to clipboard.")
             self._set_footer("Copied git-protect CLI commands to clipboard.")
 
         b_pick.clicked.connect(_pick_repo)

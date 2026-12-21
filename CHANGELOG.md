@@ -1,5 +1,8 @@
 # SecureLocker Changelog
 
+## v1.0.16
+- **Improved:** Added an inline timestamped status label and explicit next-step guidance inside **Tools → Protect GitHub Repo (Encrypted Mode)...** so **Audit Repo**, **Install Guardrails**, and **Copy CLI Commands** give immediate visible feedback inside the dialog instead of only updating the main window footer.
+
 ## v1.0.15
 - **New:** **Encrypted Repo Mode (`git-protect`)** (`init`, `audit`, `lock`, `unlock`) so public GitHub repositories can be cloned safely without exposing plaintext source code, secrets, or assets — keeping only `.git`, `.gitignore`, `README.md`, `LICENSE`, `*.vlslock`, and `LOCKED_README.txt` visible in the working tree.
 - **New:** Allowlist `.gitignore` generator (`generate_repo_gitignore`), LF-normalized executable `.git/hooks/pre-commit` & `.git/hooks/pre-push` leak-guard hooks blocking staged plaintext files, and prior-history plaintext leak auditing (`audit_git_repo`).
